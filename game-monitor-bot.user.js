@@ -2107,7 +2107,8 @@
       for (const [r, v] of Object.entries(c || {})) costs[r] = (costs[r] || 0) + (Number(v) || 0);
     }
     const lines = plan.map((stp, i) => `${i + 1}) ${stepDescribe(stp)}`).join("\n");
-    const ok = await askConfirm(`Выполнить весь план (${plan.length} шагов, ${plan.length} ОД)?\n${lines}\n\nИтого спишется: ${fmtCost(costs)}.\nШаги будут выполнены по очереди; при первой ошибке выполнение остановится. Продолжить?`);
+    const stepWord = plan.length === 1 ? "шаг" : (plan.length < 5 ? "шага" : "шагов");
+    const ok = await askConfirm(`Выполнить весь план (${plan.length} ${stepWord}, ${plan.length} ОД)?\n${lines}\n\nИтого спишется: ${fmtCost(costs).replace(/\.+$/, "")}\nШаги будут выполнены по очереди; при первой ошибке выполнение остановится. Продолжить?`);
     if (!ok) return;
     st.busy = true;
     const report = [];
