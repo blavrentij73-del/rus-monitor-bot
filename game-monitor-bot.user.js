@@ -1213,13 +1213,14 @@
       if (riverRisk) penaltyNotes.push("переправа через реку без моста ×0.82");
       if (waterOnly) penaltyNotes.push("высадка десанта ×0.90");
       const need = (defEst * 1.25) / penalty;
+      const minHomeFrac = isReb ? 0.5 : 0.25;
       const pool = basePool.map(x => ({ k: x.k, n: x.n, u: x.u, eff: x.eff }));
       let atkBase = 0, remainDefBase = comp.def;
       const chosen = {};
       for (const c of pool) {
         while (c.n > 0 && atkBase * ourAtkMult < need) {
           const nextRem = remainDefBase - (Number(c.u.def) || 0);
-          if (nextRem * ourDefMult < currentDef * 0.5) break;
+          if (nextRem * ourDefMult < currentDef * minHomeFrac) break;
           c.n -= 1;
           atkBase += Number(c.u.atk) || 0;
           remainDefBase = nextRem;
@@ -1277,7 +1278,8 @@
       if (avgDef && avgDef > 0) {
         const ratio = ourAttack / avgDef;
         const best = top.find(t => t.ownerId === realm.id) || null;
-        warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef, battles: arr.length, ratio, pAtt: (ratio * ratio) / (ratio * ratio + 1), best });
+        const bestInfo = best ? { name: best.name, ratio: best.ratio, value: best.value, valueLabel: best.valueLabel, difficulty: best.difficulty } : null;
+        warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef, battles: arr.length, ratio, pAtt: (ratio * ratio) / (ratio * ratio + 1), best: bestInfo });
       } else warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef: null, battles: 0, ratio: null, pAtt: null, best: null });
     }
     return { targets: top, totalCandidates: targets.length, ourAtkMult, ourDefMult, warAdvice, ourAttack, accuracy: st.accuracy || null };
@@ -1738,9 +1740,13 @@
     if (!list.length) {
       parts.push('<div class="rmb-empty">Подходящих целей сейчас нет: не хватает рати, цель слишком укреплена или по врагу нет данных летописи.</div>');
     } else {
-      const easy = list.slice().sort((a, b) => b.ratio - a.ratio).slice(0, 3);
+      const byRatio = list.slice().sort((a, b) => b.ratio - a.ratio);
+      const easy = byRatio.filter(x => x.ratio >= 1).slice(0, 3);
       const rich = list.slice().sort((a, b) => b.value - a.value).slice(0, 3);
-      parts.push(`<div class="rmb-adv-note">Легче всего: ${easy.map(x => `<b>${esc(x.name)}</b> (перевес ×${esc(fmt2(x.ratio))})`).join(" · ")}.<br>Выгоднее всего: ${rich.map(x => `<b>${esc(x.name)}</b> (${esc(x.valueLabel)}, ${esc(fmt1(x.value))})`).join(" · ")}.</div>`);
+      const easyTxt = easy.length
+        ? `Легче всего: ${easy.map(x => `<b>${esc(x.name)}</b> (перевес ×${esc(fmt2(x.ratio))})`).join(" · ")}.`
+        : `Целей с перевесом ≥1 сейчас нет; ближайшая — <b>${esc(byRatio[0].name)}</b> (перевес ×${esc(fmt2(byRatio[0].ratio))}).`;
+      parts.push(`<div class="rmb-adv-note">${easyTxt}<br>Выгоднее всего: ${rich.map(x => `<b>${esc(x.name)}</b> (${esc(x.valueLabel)}, ${esc(fmt1(x.value))})`).join(" · ")}.</div>`);
       for (const t of list) {
         const force = (t.chosenList || []).map(x => `${esc(x.name)} ×${x.n}`).join(" · ");
         const isWar = t.kind === "war";
