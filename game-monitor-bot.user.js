@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Русь. Время Орды — мобильный монитор-бот
 // @namespace    local.rus-monitor
-// @version      1.0.1
-// @description  Парсинг чужих походов из /api/state + опциональная автоторговля (PoC для телефона)
+// @version      1.1.0
+// @description  Чужие походы из /api/state + расчёт натиска/обороны, оценка защитников и целей + опциональная автоторговля
 // @match        https://rus.peterson.website/web/*
 // @include      https://rus.peterson.website:2087/web/*
 // @downloadURL  https://raw.githubusercontent.com/blavrentij73-del/rus-monitor-bot/main/game-monitor-bot.user.js
@@ -26,9 +26,11 @@
   const st = {
     timer: null,
     staticData: null,
+    fortRate: null,
     prev: new Map(),
     logs: [],
     current: [],
+    summary: "",
     lastDay: null,
     lastTick: null,
     done: new Set(),
@@ -72,26 +74,274 @@
     return r.json();
   }
 
-  const unitName = (data, k) => data?.rules?.units?.[k]?.name || k;
+  const KIND_LABEL = { inf: "пехота", rng: "стрелки", cav: "конница", siege: "осадные", fleet: "флот", transport: "обоз" };
+  const MODE_LABEL = { attack: "атака", raid: "набег", reinforce: "усиление", settle: "освоение", intercept: "перехват", horde_action: "Орда" };
+  const REL_LABEL = { war: "война", alliance: "союз", nap: "пакт", peace: "мир" };
+  const fmt1 = n => (Math.round(Number(n || 0) * 10) / 10).toLocaleString("ru-RU");
+  const fmt2 = n => (Math.round(Number(n || 0) * 100) / 100).toLocaleString("ru-RU");
+  const pct = n => (Number(n) > 0 ? "+" : "") + fmt1(n) + "%";
 
-  function provName(data, g, pid) {
-    const renamed = g.world.prov[pid] && g.world.prov[pid].name;
-    if (renamed) return renamed;
-    const p = (data.map?.provinces || []).find(x => x.id === pid);
-    return p ? p.name : pid;
+  function unitInfo(data, g, k) {
+    const u = data && data.rules && data.rules.units ? data.rules.units[k] : null;
+    if (u) return { name: u.name || k, atk: Number(u.atk) || 0, def: Number(u.def) || 0, kind: u.kind || "other", domain: u.domain || "land", known: true };
+    const lab = g && g.me && g.me.custom_unit_labels ? g.me.custom_unit_labels[k] : null;
+    return { name: lab && lab.name || k, atk: 0, def: 0, kind: "other", domain: lab && lab.domain || "unknown", known: false };
   }
 
-  function fmtUnits(data, units) {
-    const parts = Object.entries(units || {}).filter(([, n]) => n > 0).map(([k, n]) => `${unitName(data, k)} ${n}`);
+  function powerOf(data, g, units) {
+    const p = { atk: 0, def: 0, landCount: 0, kinds: {}, navalCount: 0, navalAtk: 0, navalDef: 0, transportCount: 0, transportDef: 0, unknownCount: 0, unknownNames: [], totalCount: 0 };
+    for (const [k, n] of Object.entries(units || {})) {
+      if (!(n > 0)) continue;
+      const u = unitInfo(data, g, k);
+      p.totalCount += n;
+      if (!u.known) {
+        p.unknownCount += n;
+        p.unknownNames.push(`${u.name} ${fmt1(n)}`);
+        continue;
+      }
+      if (u.domain === "naval" || u.kind === "fleet") {
+        p.navalCount += n;
+        p.navalAtk += u.atk * n;
+        p.navalDef += u.def * n;
+      } else if (u.kind === "transport" || u.domain === "transport") {
+        p.transportCount += n;
+        p.transportDef += u.def * n;
+      } else {
+        p.landCount += n;
+        p.atk += u.atk * n;
+        p.def += u.def * n;
+        const kind = u.kind || "other";
+        p.kinds[kind] = (p.kinds[kind] || 0) + n;
+      }
+    }
+    return p;
+  }
+
+  function emptyPower() {
+    return powerOf(null, null, {});
+  }
+
+  function addPower(a, b) {
+    a.atk += b.atk;
+    a.def += b.def;
+    a.landCount += b.landCount;
+    a.navalCount += b.navalCount;
+    a.navalAtk += b.navalAtk;
+    a.navalDef += b.navalDef;
+    a.transportCount += b.transportCount;
+    a.transportDef += b.transportDef;
+    a.unknownCount += b.unknownCount;
+    a.totalCount += b.totalCount;
+    for (const [k, n] of Object.entries(b.kinds || {})) a.kinds[k] = (a.kinds[k] || 0) + n;
+    for (const n of b.unknownNames || []) a.unknownNames.push(n);
+    return a;
+  }
+
+  function fmtKinds(kinds) {
+    return Object.entries(kinds || {}).filter(([, n]) => n > 0).map(([k, n]) => `${KIND_LABEL[k] || k} ${fmt1(n)}`).join(", ");
+  }
+
+  function fmtUnits(data, g, units) {
+    const parts = Object.entries(units || {}).filter(([, n]) => n > 0).map(([k, n]) => `${unitInfo(data, g, k).name} ${fmt1(n)}`);
     return parts.length ? parts.join(", ") : "—";
   }
 
+  function fortPerLevel(data) {
+    if (st.fortRate != null) return st.fortRate;
+    const desc = data && data.rules && data.rules.buildings && data.rules.buildings.fort ? data.rules.buildings.fort.desc : "";
+    const m = String(desc || "").match(/(\d+)\s*%\s*к\s*обороне/);
+    st.fortRate = m ? Math.min(1, Number(m[1]) / 100) : 0.3;
+    return st.fortRate;
+  }
+
+  function relLabel(rel) {
+    if (rel === "self") return "своя";
+    if (!rel) return "";
+    return REL_LABEL[rel] || rel;
+  }
+
+  function targetInfo(data, g, c) {
+    const prov = (g.world.prov || {})[c.target] || {};
+    const stp = (data.map && data.map.provinces || []).find(x => x.id === c.target) || {};
+    const myId = g.me && g.me.realm ? g.me.realm.id : null;
+    const ownerId = prov.o || null;
+    const self = ownerId === myId;
+    const reb = !!prov.reb || !ownerId;
+    const realm = ownerId && !self ? (g.world.realms || []).find(r => r.id === ownerId) || null : null;
+    const terrainKey = stp.terrain || "";
+    const terrain = data && data.rules && data.rules.terrain && data.rules.terrain[terrainKey] || terrainKey || "—";
+    return {
+      id: c.target,
+      name: prov.name || stp.name || c.target,
+      terrain,
+      fort: Number(prov.fort || 0),
+      gar: Number(prov.gar || 0),
+      reb,
+      self,
+      ownerId,
+      ownerName: self ? (g.me && g.me.realm && g.me.realm.name || "ваша держава") : (realm ? realm.name : (ownerId ? ownerId : "мятежники")),
+      rel: self ? "self" : (realm && realm.rel || ""),
+      realm: realm || null
+    };
+  }
+
+  function defenderEstimate(data, g, t) {
+    const rate = fortPerLevel(data);
+    const fm = 1 + t.fort * rate;
+    const fortNote = t.fort ? `острог ${t.fort}: оборона ×${fmt2(fm)} (+${Math.round(t.fort * rate * 100)}%)` : "острога нет";
+    if (t.reb) {
+      const op = data.rules && data.rules.units && data.rules.units.opolchenie || { atk: 1, def: 2 };
+      const atk = t.gar * (Number(op.atk) || 0);
+      const def = t.gar * (Number(op.def) || 0) * fm;
+      return {
+        kind: "reb",
+        atk,
+        def,
+        line: `Защитники: гарнизон мятежников ${fmt1(t.gar)} сотен ополчения · ⚔ ≈${fmt1(atk)} / 🛡 ≈${fmt1(def)} (${fortNote})`
+      };
+    }
+    if (t.self) {
+      const r = g.me && g.me.army_rating;
+      if (!r) return { kind: "self", line: "Защитники: ваша рать (нет данных army_rating)" };
+      const approx = Number(r.defense) * fm;
+      const dep = Number(r.deployed);
+      return {
+        kind: "self",
+        atk: Number(r.attack),
+        def: approx,
+        line: `Защитники — ваша рать: ⚔ ${fmt1(r.attack)} / 🛡 ${fmt1(r.defense)}${t.fort ? ` · ${fortNote} → оборона области ≈ ${fmt1(approx)}` : ""}${dep > 0 ? ` · в походах ${fmt1(dep)}` : " · вся в строю"}`
+      };
+    }
+    const army = t.realm ? t.realm.army : null;
+    return {
+      kind: "realm",
+      line: `Защитники — держава ${t.ownerName}: рать ${army != null ? fmt1(army) + " сотен" : "?"}, состав и бонусы неизвестны · ${fortNote}`
+    };
+  }
+
   function describe(data, g, c) {
-    const realm = (g.world.realms || []).find(r => r.id === c.realm);
-    const modes = { attack: "атака", raid: "набег", reinforce: "усиление", settle: "освоение" };
-    const target = provName(data, g, c.target);
-    const mine = g.world.prov[c.target] && g.world.prov[c.target].o === g.me?.realm?.id;
-    return `#${c.id} ${realm ? realm.name : c.realm} → ${target} · ${modes[c.mode] || c.mode} · ~${c.eta ?? "?"} х. · ${fmtUnits(data, c.units)}${mine ? " · ⚠ ЦЕЛЬ — ВАША ОБЛАСТЬ" : ""}`;
+    const realm = (g.world.realms || []).find(r => r.id === c.realm) || null;
+    const p = powerOf(data, g, c.units);
+    const t = targetInfo(data, g, c);
+    const isAttack = c.mode === "attack" || c.mode === "raid";
+    const mark = t.self && isAttack ? "⚠ " : (t.self && c.mode === "reinforce" ? "＋ " : "");
+    const lines = [];
+    lines.push(`${mark}#${c.id} ${realm ? realm.name : c.realm} → ${t.name} · ${MODE_LABEL[c.mode] || c.mode} · ~${c.eta ?? "?"} х.`);
+
+    const att = [];
+    const kl = fmtKinds(p.kinds);
+    if (p.landCount > 0) att.push(`⚔ натиск ${fmt1(p.atk)} / 🛡 оборона ${fmt1(p.def)} (база) · ${fmt1(p.landCount)} сотен${kl ? ` (${kl})` : ""}`);
+    if (p.navalCount > 0) att.push(`⛵ флот ${fmt1(p.navalCount)}: ⚔ ${fmt1(p.navalAtk)} / 🛡 ${fmt1(p.navalDef)}`);
+    if (p.transportCount > 0) att.push(`🛒 обоз ${fmt1(p.transportCount)}: 🛡 ${fmt1(p.transportDef)}`);
+    if (p.unknownCount > 0) att.push(`❓ особые отряды: ${p.unknownNames.join(", ")} (сила неизвестна)`);
+    if (!att.length) att.push("отрядов нет");
+    lines.push("  " + att.join(" · "));
+    lines.push(`  Состав: ${fmtUnits(data, g, c.units)}`);
+
+    const rel = relLabel(realm && realm.rel);
+    const rline = [`  Держава: ${realm ? realm.name : c.realm}${rel ? ` [${rel}]` : ""}`];
+    if (realm && realm.army != null) rline.push(`вся рать ${fmt1(realm.army)} сотен`);
+    if (realm && realm.fleet != null) rline.push(`флот ${fmt1(realm.fleet)}`);
+    if (realm && realm.transport != null) rline.push(`обоз ${fmt1(realm.transport)}`);
+    lines.push(rline.join(" · "));
+
+    const rate = fortPerLevel(data);
+    const fortTxt = t.fort ? `острог ${t.fort} (+${Math.round(t.fort * rate * 100)}% к обороне)` : "острог 0";
+    const ownerTxt = t.reb ? "мятежники" : (t.self ? "НАША ОБЛАСТЬ" : `держава ${t.ownerName}${relLabel(t.rel) ? ` [${relLabel(t.rel)}]` : ""}`);
+    lines.push(`  Цель: ${t.name} · ${ownerTxt} · ${t.terrain} · ${fortTxt}`);
+
+    const d = defenderEstimate(data, g, t);
+    if (isAttack) {
+      lines.push("  " + d.line);
+      if (d.def != null && d.def > 0 && p.landCount > 0) {
+        const ratio = p.atk / d.def;
+        const verdict = ratio >= 1 ? `перевес атакующего ×${fmt2(ratio)}` : `перевес защитника ×${fmt2(1 / ratio)}`;
+        lines.push(`  Оценка боя (база, без бонусов): натиск ${fmt1(p.atk)} против обороны ${fmt1(d.def)} → ${verdict}`);
+      }
+    } else if (c.mode === "reinforce") {
+      const where = t.self ? "в вашу область" : (t.reb ? "мятежникам" : `в область державы ${t.ownerName}`);
+      lines.push(`  ＋ Идёт подкрепление ${where}`);
+      if (t.self) {
+        const r = g.me && g.me.army_rating;
+        if (r) lines.push(`  Ваша рать: ⚔ ${fmt1(r.attack)} / 🛡 ${fmt1(r.defense)}`);
+      } else {
+        lines.push("  " + d.line);
+      }
+    } else {
+      lines.push("  " + d.line);
+    }
+    return lines.join("\n");
+  }
+
+  function buildSummary(data, g) {
+    const myId = g.me && g.me.realm ? g.me.realm.id : null;
+    const lines = [];
+    const r = g.me && g.me.army_rating;
+    if (r) {
+      lines.push(`Ваша рать (точно): ⚔ натиск ${fmt1(r.attack)} · 🛡 оборона ${fmt1(r.defense)} · мощь ${fmt1(r.power)}`);
+      const ex = [];
+      if (Number.isFinite(r.base)) ex.push(`отряды ${fmt1(r.base)}${Number.isFinite(r.gear) ? ` + снаряжение ${fmt1(r.gear)}` : ""}`);
+      if (Number.isFinite(r.morale)) ex.push(`дух ${fmt1(r.morale)}${Number.isFinite(r.morale_pct) ? ` (${pct(r.morale_pct)})` : ""}`);
+      if (Number.isFinite(r.piety)) ex.push(`благочестие ${fmt1(r.piety)}${Number.isFinite(r.piety_pct) ? ` (${pct(r.piety_pct)})` : ""}`);
+      if (Number.isFinite(r.happiness)) ex.push(`настроение ${fmt1(r.happiness)}${Number.isFinite(r.happiness_pct) ? ` (${pct(r.happiness_pct)})` : ""}`);
+      if (Number.isFinite(r.smith_pct)) ex.push(`кузни ${pct(r.smith_pct)}`);
+      if (Number.isFinite(r.atk_reform_pct) || Number.isFinite(r.def_reform_pct)) ex.push(`реформы +${fmt1(r.atk_reform_pct || 0)}% натиск / +${fmt1(r.def_reform_pct || 0)}% оборона`);
+      if (r.famine) ex.push("голод");
+      if (Number.isFinite(r.deployed) && r.deployed > 0) ex.push(`в походах ${fmt1(r.deployed)}`);
+      if (ex.length) lines.push("  " + ex.join(" · "));
+    }
+
+    const camps = g.world.campaigns || [];
+    const foreign = camps.filter(c => c.realm !== myId);
+    const own = camps.filter(c => c.realm === myId);
+    const fPow = emptyPower();
+    const onUsAtk = emptyPower();
+    let attacksOnUs = 0, reinforceUs = 0, onAllies = 0, onRebs = 0;
+    for (const c of foreign) {
+      const p = powerOf(data, g, c.units);
+      addPower(fPow, p);
+      const t = targetInfo(data, g, c);
+      const isAttack = c.mode === "attack" || c.mode === "raid";
+      if (t.self && isAttack) { attacksOnUs++; addPower(onUsAtk, p); }
+      else if (t.self && c.mode === "reinforce") reinforceUs++;
+      else if (t.reb) onRebs++;
+      else if (t.rel === "alliance") onAllies++;
+    }
+    const fparts = [`Чужие походы: ${foreign.length}`, `боевых сотен ${fmt1(fPow.landCount)}`, `база ⚔ ${fmt1(fPow.atk)} / 🛡 ${fmt1(fPow.def)}`];
+    if (fPow.navalCount) fparts.push(`флот ${fmt1(fPow.navalCount)}`);
+    if (fPow.transportCount) fparts.push(`обоз ${fmt1(fPow.transportCount)}`);
+    if (fPow.unknownCount) fparts.push(`❓ ${fmt1(fPow.unknownCount)}`);
+    lines.push(fparts.join(" · "));
+    if (foreign.length) {
+      const det = [
+        `⚠ атак на нашу область: ${attacksOnUs}${attacksOnUs ? ` (⚔ ${fmt1(onUsAtk.atk)})` : ""}`,
+        `＋ подкреплений к нам: ${reinforceUs}`,
+        `по мятежникам: ${onRebs}`,
+        `по союзникам: ${onAllies}`
+      ];
+      lines.push("  " + det.join(" · "));
+      if (attacksOnUs && r && onUsAtk.atk > 0) {
+        const def = Number(r.defense);
+        const atk = onUsAtk.atk;
+        const ratio = def / atk;
+        lines.push(`  Оборона ${fmt1(def)} против их натиска ${fmt1(atk)} (база) → ${ratio >= 1 ? "перевес наш" : "перевес врага"} ×${fmt2(ratio >= 1 ? ratio : 1 / ratio)}`);
+      }
+    }
+    if (own.length) {
+      const oPow = emptyPower();
+      for (const c of own) addPower(oPow, powerOf(data, g, c.units));
+      lines.push(`Ваши походы: ${own.length} · боевых сотен ${fmt1(oPow.landCount)} · база ⚔ ${fmt1(oPow.atk)} / 🛡 ${fmt1(oPow.def)}`);
+    }
+    let rebCount = 0, rebGar = 0;
+    for (const p of Object.values(g.world.prov || {})) {
+      if (p.reb && p.gar > 0) { rebCount++; rebGar += Number(p.gar) || 0; }
+    }
+    if (rebCount) {
+      const u = data && data.rules && data.rules.units && data.rules.units.opolchenie || { atk: 1, def: 2 };
+      lines.push(`Мятежники: ${rebCount} обл. · ${fmt1(rebGar)} сотен · база ⚔ ${fmt1(rebGar * (Number(u.atk) || 0))} / 🛡 ${fmt1(rebGar * (Number(u.def) || 0))}`);
+    }
+    lines.push("«База» — по уставным atk/def отрядов; дух, реформы, снаряжение и порядок чужих держав сервер не отдаёт.");
+    return lines.join("\n");
   }
 
   const sig = c => JSON.stringify([c.units, c.eta, c.status, c.target, c.mode]);
@@ -117,7 +367,7 @@
     try {
       const data = await loadStatic();
       const g = await getState();
-      const me = g.me?.realm?.id;
+      const me = g.me && g.me.realm ? g.me.realm.id : null;
       const foreign = (g.world.campaigns || []).filter(c => c.realm !== me);
       const next = new Map(foreign.map(c => [c.id, c]));
       const changed = [];
@@ -132,6 +382,7 @@
       }
       st.prev = next;
       st.current = foreign.map(c => describe(data, g, c));
+      st.summary = buildSummary(data, g);
       st.lastDay = g.day;
       st.lastTick = new Date().toLocaleTimeString("ru-RU");
       renderStatus();
@@ -144,7 +395,8 @@
   function renderStatus() {
     if (!st.ui) return;
     st.ui.status.textContent = `Ход ${st.lastDay ?? "?"} · чужих походов: ${st.current.length} · обновлено ${st.lastTick ?? "—"}`;
-    st.ui.list.textContent = st.current.length ? st.current.join("\n") : "Чужих походов нет";
+    if (st.ui.summary) st.ui.summary.textContent = st.summary || "Расчёт…";
+    st.ui.list.textContent = st.current.length ? st.current.join("\n\n") : "Чужих походов нет";
     st.ui.toggle.textContent = st.timer ? "⏸ Стоп" : "▶ Старт";
   }
 
@@ -171,7 +423,7 @@
   function buildUi() {
     const root = document.createElement("div");
     root.id = "rus-monitor-bot-ui";
-    root.style.cssText = "position:fixed;right:10px;bottom:70px;z-index:2147483647;font:13px/1.35 system-ui,Arial,sans-serif;max-width:min(92vw,360px);";
+    root.style.cssText = "position:fixed;right:10px;bottom:70px;z-index:2147483647;font:13px/1.35 system-ui,Arial,sans-serif;max-width:min(94vw,420px);";
 
     const panel = document.createElement("div");
     panel.style.cssText = "display:none;margin-bottom:8px;background:#fffdf5;border:1px solid #c9b58a;border-radius:14px;box-shadow:0 8px 28px rgba(0,0,0,.35);padding:10px;color:#2b1d10;";
@@ -184,8 +436,12 @@
     status.style.cssText = "font-size:12px;color:#6b5b45;margin-bottom:6px;";
     status.textContent = "Запуск…";
 
+    const summary = document.createElement("div");
+    summary.style.cssText = "white-space:pre-wrap;font-size:12px;line-height:1.35;color:#3d2c17;background:#f8f2e2;border-radius:8px;padding:6px 8px;margin-bottom:6px;max-height:28vh;overflow:auto;";
+    summary.textContent = "Расчёт…";
+
     const list = document.createElement("div");
-    list.style.cssText = "white-space:pre-wrap;font-size:12px;border-top:1px solid #e2d5b8;border-bottom:1px solid #e2d5b8;padding:6px 0;max-height:150px;overflow:auto;";
+    list.style.cssText = "white-space:pre-wrap;font-size:12px;line-height:1.38;border-top:1px solid #e2d5b8;border-bottom:1px solid #e2d5b8;padding:6px 0;max-height:38vh;overflow:auto;";
     list.textContent = "Загрузка…";
 
     const controls = document.createElement("div");
@@ -239,9 +495,9 @@
     controls.append(refresh, toggle, autoLbl);
 
     const logs = document.createElement("div");
-    logs.style.cssText = "white-space:pre-wrap;font-size:11px;line-height:1.3;color:#4a4032;max-height:120px;overflow:auto;background:#f8f2e2;border-radius:8px;padding:6px;";
+    logs.style.cssText = "white-space:pre-wrap;font-size:11px;line-height:1.3;color:#4a4032;max-height:110px;overflow:auto;background:#f8f2e2;border-radius:8px;padding:6px;";
 
-    panel.append(head, status, list, controls, logs);
+    panel.append(head, status, summary, list, controls, logs);
 
     const btn = document.createElement("button");
     btn.type = "button";
@@ -257,7 +513,7 @@
     root.append(panel, btn);
     document.body.appendChild(root);
 
-    st.ui = { root, panel, status, list, logs, toggle, autoChk };
+    st.ui = { root, panel, status, summary, list, logs, toggle, autoChk };
   }
 
   (async () => {
@@ -274,6 +530,7 @@
       tick,
       start,
       stop,
+      describe: (g, c) => describe(st.staticData, g, c),
       destroy: () => {
         stop();
         st.ui?.root?.remove();
