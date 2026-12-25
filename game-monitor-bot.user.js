@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Русь. Время Орды — мобильный монитор-бот
 // @namespace    local.rus-monitor
-// @version      1.7.0
-// @description  Монитор и советник стратега: прогноз боя по летописи, планировщик выгодных и лёгких целей (мятежники и враги, с учётом острогов, мостов, трактов, разорения и населения), выполнение плана с подтверждением, умные закупки, уведомления, риск-детектор, графики, настройки и PWA
+// @version      1.8.0
+// @description  Монитор и советник стратега: маршруты и перехваты, осады, план на 3 хода, угрозы и дипломатия, калибровка прогноза, экономический прогноз, кнопочная докупка дефицита, планировщик целей, выполнение плана, уведомления, риск-детектор, графики, настройки и PWA
 // @match        https://rus.peterson.website/web/*
 // @include      https://rus.peterson.website:2087/web/*
 // @downloadURL  https://raw.githubusercontent.com/blavrentij73-del/rus-monitor-bot/main/game-monitor-bot.user.js
@@ -52,6 +52,13 @@
     equipmentHtml: "",
     plannerHtml: "",
     reconHtml: "",
+    futureHtml: "",
+    threatsHtml: "",
+    siegesHtml: "",
+    futureModel: null,
+    threatModel: null,
+    siegeModel: null,
+    realmHistory: { days: {} },
     unitsHtml: "",
     summaryHtml: "",
     cardsHtml: "",
@@ -205,11 +212,27 @@
         pred.ok = !!hit.win === !!pred.predWinAtt;
         acc.total += 1;
         if (pred.ok) acc.correct += 1;
-        acc.checks.push({ day: pred.day, realm: pred.realmName, target: pred.targetName, pred: !!pred.predWinAtt, actual: !!hit.win, ok: pred.ok });
+        acc.checks.push({ day: pred.day, realm: pred.realmName, target: pred.targetName, pred: !!pred.predWinAtt, pAtt: pred.pAtt != null ? Number(pred.pAtt) : null, actual: !!hit.win, ok: pred.ok });
         if (acc.checks.length > 20) acc.checks = acc.checks.slice(-20);
         changed = true;
       }
-      if (changed) { saveLS("rmb-predictions-v1", st.predictions); saveLS("rmb-accuracy-v1", acc); }
+      if (changed) {
+        const done = st.predictions.filter(p => p && p.done && Number.isFinite(Number(p.pAtt)));
+        if (done.length) {
+          let sb = 0, sc = 0;
+          for (const p of done) {
+            const pr = Math.max(0, Math.min(1, Number(p.pAtt) || 0));
+            const ac = p.actualWin ? 1 : 0;
+            sb += Math.pow(pr - ac, 2);
+            sc += pr;
+          }
+          acc.brier = Math.round((sb / done.length) * 1000) / 1000;
+          acc.avgConfidence = Math.round((sc / done.length) * 100) / 100;
+          acc.doneCount = done.length;
+        }
+        saveLS("rmb-predictions-v1", st.predictions);
+        saveLS("rmb-accuracy-v1", acc);
+      }
     } catch (e) {}
   }
 
@@ -351,6 +374,24 @@
       const ks = Object.keys(days).map(Number).sort((a, b) => a - b);
       while (ks.length > 30) delete days[ks.shift()];
       saveLS("rmb-econ-history-v1", st.econHistory);
+    } catch (e) {}
+  }
+
+  function updateRealmHistory(g) {
+    try {
+      const realms = g.world && g.world.realms || [];
+      if (!realms.length) return;
+      if (!st.realmHistory || typeof st.realmHistory !== "object") st.realmHistory = { days: {} };
+      const days = st.realmHistory.days || (st.realmHistory.days = {});
+      const snap = {};
+      for (const r of realms) {
+        if (!r || !r.id) continue;
+        snap[r.id] = { army: Number(r.army) || 0, fleet: Number(r.fleet) || 0, provs: Number(r.provs) || 0, rel: r.rel || "" };
+      }
+      days[String(g.day)] = snap;
+      const ks = Object.keys(days).map(Number).sort((a, b) => a - b);
+      while (ks.length > 15) delete days[ks.shift()];
+      saveLS("rmb-realm-history-v1", st.realmHistory);
     } catch (e) {}
   }
 
@@ -500,6 +541,15 @@
       rel: self ? "self" : (realm && realm.rel || ""),
       realm: realm || null
     };
+  }
+
+  function provName(data, id) {
+    if (!st.provNameMap) {
+      const m = {};
+      for (const p of (data && data.map && data.map.provinces) || []) if (p && p.id) m[p.id] = p.name || p.id;
+      st.provNameMap = m;
+    }
+    return st.provNameMap[id] || id;
   }
 
   function provinceFeatures(t) {
@@ -1159,6 +1209,7 @@
     for (const sp of (data.map && data.map.provinces) || []) staticMap[sp.id] = sp;
     const owned = Object.keys(provinces).filter(id => provinces[id] && provinces[id].o === myId && !provinces[id].reb);
     const dist = {};
+    const prev = {};
     const queue = [];
     for (const id of owned) { dist[id] = 0; queue.push(id); }
     while (queue.length) {
@@ -1166,7 +1217,7 @@
       const sp = staticMap[cur];
       if (!sp) continue;
       const nb = [].concat(sp.neighbors || [], sp.water_neighbors || []);
-      for (const n of nb) { if (dist[n] == null) { dist[n] = dist[cur] + 1; queue.push(n); } }
+      for (const n of nb) { if (dist[n] == null) { dist[n] = dist[cur] + 1; prev[n] = cur; queue.push(n); } }
     }
     const landDist = {};
     const landQueue = [];
@@ -1251,6 +1302,14 @@
       if (dev > 0) { value *= Math.max(0.2, 1 - dev / 100); valueParts.push(`разорение ${fmt1(dev)}%`); }
       value = Math.round(value * 10) / 10;
       const hops = dist[id] != null ? dist[id] : null;
+      const routeIds = [];
+      let rcur = id, rguard = 0;
+      while (rcur != null && dist[rcur] != null && rguard++ < 40) {
+        routeIds.unshift(rcur);
+        if (dist[rcur] === 0) break;
+        rcur = prev[rcur];
+      }
+      const routeNames = routeIds.map(x => provName(data, x));
       const ease = Math.max(0.3, Math.min(2, ratio));
       const near = 1 / (1 + (hops == null ? 6 : hops) * 0.2);
       const score = value * (0.5 + ease) * near;
@@ -1263,7 +1322,7 @@
         gar, mil, fort, pop, dev, bridge, shipyard, trakt, port, special, capital: !!(ownerRealm && ownerRealm.capital === id),
         defEst, defSource, chosen, chosenList, atkBase, estAtk, ratio, penalty, penaltyNotes,
         homeDefPct: currentDef > 0 ? (remainDefBase * ourDefMult / currentDef) : 0,
-        hops, riverRisk, waterOnly, value, valueLabel, valueParts, score, difficulty,
+        hops, routeNames, riverRisk, waterOnly, value, valueLabel, valueParts, score, difficulty,
         land: sp.land || "", resKey: sp.res || "", areaFactor: Number(sp.area_factor) || 1
       });
     }
@@ -1292,6 +1351,178 @@
       } else warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef: null, battles: 0, ratio: null, pAtt: null, best: null });
     }
     return { targets: top, easyTop, valueTop, totalCandidates: targets.length, ourAtkMult, ourDefMult, warAdvice, ourAttack, accuracy: st.accuracy || null };
+  }
+
+  function siegeModel(data, g, insights) {
+    const myId = g.me && g.me.realm ? g.me.realm.id : null;
+    const out = { list: [], own: [], defending: [], other: [] };
+    if (!myId) return out;
+    const rate = fortPerLevel(data);
+    for (const c of (g.world.campaigns || [])) {
+      if (!c) continue;
+      const st = c.siege || null;
+      if (c.status !== "sieging" && !st) continue;
+      const t = targetInfo(data, g, c);
+      const prov = (g.world.prov || {})[c.target] || {};
+      const mine = c.realm === myId;
+      const defending = !mine && (c.siege_owner === myId || prov.o === myId);
+      const sg = st || {};
+      const rounds = Number(sg.rounds) || 0;
+      const pressure = Number(sg.pressure) || 0;
+      const order = sg.order || c.approach || "assault";
+      const realm = (g.world.realms || []).find(r => r.id === c.realm) || null;
+      const p = powerOf(data, g, c.units);
+      let ratio = null, tone = "neutral", advice = "";
+      if (mine) {
+        const fc = forecastForAttack(data, g, c, p, t, insights);
+        ratio = fc ? fc.ratio : null;
+        if (rounds >= 2) { tone = "amber"; advice = `Раунд ${rounds}/3 — штурм автоматически не позднее 3-го раунда. `; }
+        if (ratio != null) {
+          if (ratio >= 1.4) advice += `Перевес ×${fmt2(ratio)} — штурм выгоден.`;
+          else if (ratio >= 1) advice += `Перевес ×${fmt2(ratio)} — штурм возможен, но потери будут заметными; можно продолжить осаду или дать отдых.`;
+          else advice += `Сил для штурма мало (×${fmt2(ratio)}) — лучше продолжать осаду/отдых или отступить.`;
+        } else advice += "Прогноз по летописи недоступен — оцените штурм по силам.";
+      } else if (defending) {
+        const r = g.me && g.me.army_rating;
+        const hist = insights && insights.byDef && insights.byDef[c.realm];
+        const mult = hist && hist.length ? avgNum(hist) : (insights && insights.avgDef || 1.3);
+        const fm = 1 + t.fort * rate;
+        const edef = p.def * mult * fm;
+        if (r && edef > 0) ratio = Number(r.attack) / edef;
+        if (rounds >= 2) { tone = "red"; advice = `Осада идёт к финалу (раунд ${rounds}/3) — если не принять меры, область падёт. `; }
+        else { tone = "amber"; advice = "Враг осаждает вашу область. "; }
+        if (ratio != null) advice += ratio >= 1 ? `Наша рать сильнее похода ×${fmt2(ratio)} — можно попытаться снять осаду (⚡1 ОД).` : `Поход сильнее нашей рати ×${fmt2(1 / ratio)} — снятие осады рискованно.`;
+      } else {
+        advice = "Чужая осада — наблюдаем.";
+      }
+      const item = {
+        id: c.id, mine, defending, targetId: c.target, targetName: t.name, ownerName: t.ownerName, rel: t.rel,
+        realmName: realm ? realm.name : c.realm, mode: c.mode, rounds, pressure, order, fort: t.fort, gar: t.gar,
+        ratio, tone, advice, breakout_pending: !!sg.breakout_pending, retreating: !!c.retreating, units: c.units || {}
+      };
+      out.list.push(item);
+      if (mine) out.own.push(item); else if (defending) out.defending.push(item); else out.other.push(item);
+    }
+    return out;
+  }
+
+  function threatModel(data, g, foreign, insights) {
+    const me = g.me;
+    if (!me || !me.realm) return null;
+    const myId = me.realm.id;
+    const realms = g.world.realms || [];
+    const prov = g.world.prov || {};
+    const staticMap = {};
+    for (const sp of (data.map && data.map.provinces) || []) staticMap[sp.id] = sp;
+    const owned = new Set(Object.keys(prov).filter(id => prov[id] && prov[id].o === myId && !prov[id].reb));
+    const borderByRealm = {};
+    for (const [id, pv] of Object.entries(prov)) {
+      if (!pv || !pv.o || pv.o === myId || pv.reb) continue;
+      const sp = staticMap[id];
+      if (!sp) continue;
+      let touches = 0;
+      for (const n of [].concat(sp.neighbors || [], sp.water_neighbors || [])) if (owned.has(n)) touches++;
+      if (!touches) continue;
+      const b = borderByRealm[pv.o] || (borderByRealm[pv.o] = { count: 0, names: [] });
+      b.count++;
+      if (b.names.length < 5) b.names.push(pv.name || sp.name || id);
+    }
+    const days = st.realmHistory && st.realmHistory.days || {};
+    const prevKeys = Object.keys(days).map(Number).filter(d => d < Number(g.day)).sort((a, b) => b - a);
+    const prevSnap = prevKeys.length ? days[String(prevKeys[0])] : null;
+    const myArmy = Number(me.eco && me.eco.army) || 0;
+    const myFleet = Number(me.eco && me.eco.fleet) || 0;
+    const myAttack = Number(me.army_rating && me.army_rating.attack) || 0;
+    const wars = realms.filter(r => r && r.id !== myId && r.rel === "war").map(r => {
+      const arr = insights && insights.defPowByRealm && insights.defPowByRealm[r.id] || [];
+      const avgDef = arr.length ? avgNum(arr) : null;
+      const army = Number(r.army) || 0;
+      const prevArmy = prevSnap && prevSnap[r.id] ? Number(prevSnap[r.id].army) : null;
+      const growth = prevArmy != null && prevArmy > 0 ? (army - prevArmy) / prevArmy : null;
+      const br = borderByRealm[r.id] || { count: 0, names: [] };
+      const camps = foreign.filter(c => c.realm === r.id);
+      const attacks = camps.filter(c => c.mode === "attack" || c.mode === "raid");
+      let onUs = 0;
+      for (const c of attacks) { if (targetInfo(data, g, c).self) onUs++; }
+      const threatScore = army / Math.max(1, myArmy) + (br.count ? 0.5 : 0) + onUs * 1.5 + (growth && growth > 0 ? Math.min(0.5, growth) : 0);
+      return {
+        id: r.id, name: r.name, army, fleet: Number(r.fleet) || 0, provs: Number(r.provs) || 0, growth,
+        borderCount: br.count, borderNames: br.names, onUs, offensives: attacks.length,
+        avgDef, ratio: avgDef && myAttack ? myAttack / avgDef : null, threatScore
+      };
+    }).sort((a, b) => b.threatScore - a.threatScore);
+    const allies = realms.filter(r => r && r.id !== myId && r.rel === "alliance").map(r => {
+      let underAttack = 0;
+      for (const c of foreign) {
+        if (c.realm === myId) continue;
+        if (c.mode !== "attack" && c.mode !== "raid") continue;
+        const t = targetInfo(data, g, c);
+        if (!t.self && t.ownerId === r.id) underAttack++;
+      }
+      return { id: r.id, name: r.name, army: Number(r.army) || 0, fleet: Number(r.fleet) || 0, underAttack };
+    }).sort((a, b) => b.army - a.army);
+    const attacksOnOthers = foreign.filter(c => (c.mode === "attack" || c.mode === "raid") && !targetInfo(data, g, c).self).length;
+    const attacksOnUs = foreign.filter(c => (c.mode === "attack" || c.mode === "raid") && targetInfo(data, g, c).self).length;
+    return { wars, allies, myArmy, myFleet, myAttack, attacksOnUs, attacksOnOthers, borderWarRealms: wars.filter(w => w.borderCount > 0).length, allyUnderAttack: allies.reduce((a, x) => a + x.underAttack, 0) };
+  }
+
+  function futurePlanModel(data, g, adv, pl) {
+    const me = g.me;
+    if (!me || !me.realm) return null;
+    const rawRes = me.realm.res || {};
+    const net = me.eco && me.eco.net || {};
+    const apObj = me.eco && me.eco.ap || {};
+    const regen = Number(apObj.regen) || 0;
+    const apMax = Number(apObj.max) || Number(me.realm.ap) || 30;
+    let ap = Number(me.realm.ap) || 0;
+    const res = {};
+    for (const [k, v] of Object.entries(rawRes)) res[k] = Number(v) || 0;
+    const queue = [];
+    const seen = new Set();
+    const add = item => {
+      if (!item) return;
+      if (item.key) { if (seen.has(item.key)) return; seen.add(item.key); }
+      queue.push(item);
+    };
+    if (adv && adv.plan) for (const stp of adv.plan) {
+      let key = "";
+      if (stp.type === "equip") key = "equip:" + stp.e.key;
+      else if (stp.type === "unit") key = "unit:" + stp.u.k + ":" + stp.qty;
+      else if (stp.type === "build") key = "build:" + stp.b.pid + ":" + stp.b.key;
+      else if (stp.type === "tech") key = "tech:" + stp.t.k;
+      else if (stp.type === "buy") key = "buy:" + stp.res + ":" + stp.qty;
+      add({ key, desc: stepDescribe(stp), cost: stepCostObj(stp), ap: 1, note: "из плана «Совет»" });
+    }
+    const apAttack = Number(data.rules && data.rules.ap_cost && data.rules.ap_cost.attack) || 2;
+    if (pl && pl.targets) for (const t of pl.targets.slice(0, 2)) {
+      add({ key: "attack:" + t.id, desc: `Поход: ${t.name} (${t.kind === "war" ? "война · " + t.ownerName : "мятежники"}) — перевес ×${fmt2(t.ratio)}, ${t.difficulty}`, cost: {}, ap: apAttack, note: `отряд: ${(t.chosenList || []).map(x => x.name + " ×" + x.n).join(", ") || "—"} · ~${t.hops != null ? t.hops + " перех." : "далеко"}` });
+    }
+    if (adv && adv.equipment && adv.equipment.list) for (const e of adv.equipment.list) add({ key: "equip:" + e.key, desc: `Улучшить снаряжение «${e.name}» до ур. ${e.nextLevel}`, cost: e.cost || {}, ap: 1, note: "снаряжение" });
+    if (adv && adv.buildings && adv.buildings.list) for (const b of adv.buildings.list) add({ key: "build:" + b.pid + ":" + b.key, desc: `Построить «${b.name}» до ур. ${b.nextLvl} в ${b.pname}`, cost: b.cost || {}, ap: 1, note: "стройка" });
+    if (adv && adv.techs && adv.techs.list) for (const t of adv.techs.list) add({ key: "tech:" + t.k, desc: `Исследовать «${t.name}»`, cost: t.cost || {}, ap: 1, note: "технология" });
+    const days = [];
+    for (let i = 0; i < 3; i++) {
+      if (i > 0) {
+        for (const k of Object.keys(res)) res[k] = Math.max(0, (Number(res[k]) || 0) + (Number(net[k]) || 0));
+        ap = Math.min(apMax, ap + regen);
+      }
+      const apStart = ap;
+      const steps = [];
+      for (const item of queue) {
+        if (item.done) continue;
+        if (ap + 1e-9 < item.ap) continue;
+        if (!canAffordCost(item.cost, res, 1)) continue;
+        for (const [r, v] of Object.entries(item.cost || {})) res[r] = (Number(res[r]) || 0) - (Number(v) || 0);
+        ap -= item.ap;
+        item.done = true;
+        const ct = item.cost && Object.keys(item.cost).length ? fmtCost(item.cost) : "";
+        steps.push({ desc: item.desc, costText: `${ct ? ct + " · " : ""}${item.ap} ОД`, note: item.note || "" });
+        if (steps.length >= 6) break;
+      }
+      days.push({ n: i + 1, day: (Number(g.day) || 0) + i, apStart: Math.round(apStart * 10) / 10, apEnd: Math.round(ap * 10) / 10, steps });
+    }
+    const pending = queue.filter(x => !x.done).length;
+    return { days, pending, regen, apMax, apNow: Number(me.realm.ap) || 0 };
   }
 
   function reconModel(data, g) {
@@ -1342,10 +1573,26 @@
     const ser = f => keys.map(d => Number(hist[d][f]) || 0);
     const series = { days: keys, silver: ser("silver"), grain: ser("grain"), army: ser("army"), power: ser("power"), grainPrice: ser("grainPrice") };
     const storage = Number(eco.storage) || 0;
+    const stockSilver = Number(res.silver) || 0;
+    const forecastDays = [];
+    for (let i = 1; i <= 5; i++) {
+      const gr = stockGrain + netGrain * i;
+      forecastDays.push({
+        turn: i, day: Number(g.day || 0) + i,
+        silver: Math.max(0, stockSilver + (Number(net.silver) || 0) * i),
+        grainRaw: gr,
+        grain: storage > 0 ? Math.max(0, Math.min(storage, gr)) : Math.max(0, gr),
+        wood: Math.max(0, (Number(res.wood) || 0) + (Number(net.wood) || 0) * i),
+        iron: Math.max(0, (Number(res.iron) || 0) + (Number(net.iron) || 0) * i),
+        knowledge: Math.max(0, (Number(res.knowledge) || 0) + (Number(net.knowledge) || 0) * i)
+      });
+    }
+    const storageOverflowDay = netGrain > 0 && storage > 0 && stockGrain < storage ? Math.ceil((storage - stockGrain) / netGrain) : null;
+    const silverZeroDay = (Number(net.silver) || 0) < 0 && stockSilver > 0 ? Math.ceil(stockSilver / -(Number(net.silver) || 0)) : null;
     return {
       nets, netSilver: Number(net.silver) || 0, tax: Number(eco.tax) || 0, food: Number(eco.food) || 0, pop: Number(eco.pop) || 0, manpower: Number(eco.manpower) || 0,
       season: g.season || "", month: cal.month || "", year: cal.year || "", winter: cal.winter || "", forecast: cal.forecast || "", daysToForecast, monthIndex, winterSoon,
-      stockGrain, stockSilver: Number(res.silver) || 0, netGrain, grainDays, series, storage, winterTip
+      stockGrain, stockSilver, netGrain, grainDays, series, storage, winterTip, forecastDays, storageOverflowDay, silverZeroDay
     };
   }
 
@@ -1566,8 +1813,38 @@
       { icon: "⚡", text: `${fmt1(ap)} ОД` }
     ];
 
+    const deficitBuys = [];
+    const plannedBuyRes = new Set(plan.filter(x => x.type === "buy").map(x => x.res));
+    const buyCands = [];
+    for (const tip of deficitTips(data, g, avail)) {
+      if (tip.res && tip.qty > 0 && tip.price > 0 && !plannedBuyRes.has(tip.res) && !buyCands.some(x => x.res === tip.res)) buyCands.push({ res: tip.res, qty: tip.qty, price: tip.price });
+    }
+    const gs = getSettings();
+    const grainTarget = Number(gs.grainTarget) || 200;
+    const grainStock = Number(res.grain) || 0;
+    const grainLeft = me.commerce && me.commerce.market_remaining && me.commerce.market_remaining.grain ? Number(me.commerce.market_remaining.grain.buy) : 0;
+    const grainPrice = Number(me.market && me.market.grain && me.market.grain.buy) || 0;
+    if (!plannedBuyRes.has("grain") && grainStock < grainTarget && grainLeft > 0 && grainPrice > 0) {
+      buyCands.push({ res: "grain", qty: Math.min(Math.ceil(grainTarget - grainStock), grainLeft), price: grainPrice });
+    }
+    let silverBudget = Number(res.silver) || 0;
+    for (const c of buyCands) {
+      if (deficitBuys.length >= 3) break;
+      const price = Number(c.price) || 0;
+      if (!(price > 0)) continue;
+      const rem = me.commerce && me.commerce.market_remaining && me.commerce.market_remaining[c.res];
+      const left = rem ? Number(rem.buy) || 0 : Number(c.qty) || 0;
+      const qty = Math.min(Math.round(Number(c.qty) || 0), Math.max(0, Math.floor(left)), Math.max(0, Math.floor(silverBudget / price)));
+      if (!(qty > 0)) continue;
+      const cost = qty * price;
+      deficitBuys.push({ res: c.res, name: RES_LABEL[c.res] || c.res, qty, price, cost });
+      silverBudget -= cost;
+    }
+    const deficitTotal = deficitBuys.reduce((a, x) => a + x.cost, 0);
+
     return {
       headline, tone, date: g.date || "", season: g.season || "", wars, resChips, plan, totalAtkGain, totalDefGain, altEquip, equipmentNote, warnings, risks, picks, avail, comp, needDefense, style: pref,
+      deficitBuys, deficitTotal,
       equipment: { pick: eqPick, alt: altEquip, list: eqs.slice(0, 5), note: equipmentNote },
       buildings: { pick: bldPick, list: blds.filter(x => x.affordable).slice(0, 4) },
       techs: { pick: techPick, list: techsAdv.filter(x => x.affordable).slice(0, 3) },
@@ -1628,9 +1905,15 @@
     }
     if (m.equipmentNote) parts.push(`<div class="rmb-adv-note">🛠 ${esc(m.equipmentNote)}</div>`);
     for (const w of m.warnings) parts.push(`<div class="rmb-adv-warn">⚠ ${esc(w)}</div>`);
-    if (m.market && m.market.tips.length) {
+    if ((m.market && m.market.tips.length) || (m.deficitBuys && m.deficitBuys.length)) {
       parts.push('<div class="rmb-section-title" style="margin-top:8px">🛒 Торговля и закупки</div>');
-      for (const tip of m.market.tips) {
+      if (m.deficitBuys && m.deficitBuys.length) {
+        const dbTxt = m.deficitBuys.map(b => `${b.name} ×${fmt1(b.qty)} (≈${fmt1(b.cost)} сер.)`).join(" · ");
+        const apNeed = m.deficitBuys.length;
+        const apHave = Math.floor(Number(st.lastG && st.lastG.me && st.lastG.me.realm && st.lastG.me.realm.ap) || 0);
+        parts.push(`<div class="rmb-adv-note">🛒 <b>Докупить дефицит:</b> ${esc(dbTxt)} · всего ≈${esc(fmt1(m.deficitTotal))} сер. · ${apNeed} ОД${apHave < apNeed ? " (сейчас ОД не хватает — можно нажать после восстановления)" : ""}. <button type="button" class="rmb-act-btn" data-rmb-act="deficits">Купить дефицит</button></div>`);
+      }
+      for (const tip of (m.market && m.market.tips || [])) {
         let extra = "";
         if (tip.inPlan) extra = ' <span class="rmb-tag ok">в плане выше</span>';
         else if (tip.res && tip.qty > 0 && tip.price > 0) extra = ` <button type="button" class="rmb-act-btn" data-rmb-act="buy" data-res="${esc(tip.res)}" data-qty="${tip.qty}">Купить</button>`;
@@ -1731,6 +2014,13 @@
     } else {
       parts.push(`<div class="rmb-legend">📈 Графики появятся после 2+ дней наблюдения (накоплено дней: ${days.length}).</div>`);
     }
+    if (e.forecastDays && e.forecastDays.length) {
+      const rows = e.forecastDays.map(d => `через ${d.turn} х. (ход ${d.day}): серебро ${fmt1(d.silver)} · зерно ${fmt1(d.grain)}${d.grainRaw > (e.storage || Infinity) ? " (в житницах " + fmt1(e.storage) + ", излишек пропадёт)" : ""} · дерево ${fmt1(d.wood)} · железо ${fmt1(d.iron)} · знания ${fmt1(d.knowledge)}`);
+      const notes = [];
+      if (e.storageOverflowDay) notes.push(`⚠ Житницы переполнятся примерно через ${e.storageOverflowDay} х. (вместимость ${fmt1(e.storage)} зер.)`);
+      if (e.silverZeroDay) notes.push(`⚠ Серебро закончится примерно через ${e.silverZeroDay} х.`);
+      parts.push(`<details class="rmb-units-all"><summary>📅 Прогноз экономики на 5 ходов (по текущему балансу)</summary><div class="rmb-details">${[rows.join("\n"), notes.join("\n")].filter(Boolean).join("\n")}</div></details>`);
+    }
     if (m.market && m.market.prices.length) {
       const lines = m.market.prices.map(p => {
         const tr = p.changePct != null ? ` (${p.changePct > 0 ? "▲ +" : "▼ "}${p.changePct.toFixed(1)}%)` : "";
@@ -1776,9 +2066,12 @@
         if (t.riverRisk) feats.push("река без моста ×0.82");
         if (t.waterOnly) feats.push("только по воде ×0.90");
         const penTxt = t.penaltyNotes && t.penaltyNotes.length ? ` · <span class="rmb-muted">⚠ ${esc(t.penaltyNotes.join("; "))}</span>` : "";
+        const rn = t.routeNames || [];
+        const routeTxt = rn.length > 1 ? (rn.length > 6 ? [...rn.slice(0, 2), "…", ...rn.slice(-3)].join(" → ") : rn.join(" → ")) : "";
         parts.push(`<div class="rmb-unit-card">
           <div class="rmb-unit-head"><span class="rmb-unit-name">${esc(t.name)}</span>${kindBadge}${diffBadge}<span class="rmb-unit-avail ok">${t.hops != null ? (t.hops === 0 ? "своя земля" : `~${t.hops} перех.`) : "далеко"}</span></div>
           <div class="rmb-unit-stats">${esc(t.terrain)}${feats.length ? " · " + esc(feats.join(" · ")) : ""}</div>
+          ${routeTxt ? `<div class="rmb-unit-why">Маршрут: ${esc(routeTxt)}${t.waterOnly ? " · только по воде" : ""}</div>` : ""}
           <div class="rmb-unit-stats">Защита ≈ <b>${esc(fmt1(t.defEst))}</b>: ${esc(t.defSource)}</div>
           <div class="rmb-unit-stats">Ценность: <b>${esc(t.valueLabel)}</b> (${esc(fmt1(t.value))}) · ${esc((t.valueParts || []).join(", ") || "—")}</div>
           <div class="rmb-unit-stats">Отряд: <b>${force || "—"}</b></div>
@@ -1800,7 +2093,9 @@
     if (planner.accuracy && planner.accuracy.total > 0) {
       const a = planner.accuracy;
       const pct = Math.round((a.correct / Math.max(1, a.total)) * 100);
-      parts.push(`<div class="rmb-adv-note">📐 Точность прогноза боёв: сбылось <b>${a.correct} из ${a.total}</b> (${pct}%). Прогнозы записываются по замеченным атакам и сверяются с летописью.</div>`);
+      const brier = Number(a.brier);
+      const calTxt = Number.isFinite(brier) ? ` · калибровка (Brier): <b>${esc(fmt2(brier))}</b> — ${brier < 0.15 ? "высокая" : brier < 0.25 ? "средняя" : "низкая"} точность вероятностей, средняя уверенность ${Math.round((Number(a.avgConfidence) || 0) * 100)}%` : "";
+      parts.push(`<div class="rmb-adv-note">📐 Точность прогноза боёв: сбылось <b>${a.correct} из ${a.total}</b> (${pct}%)${calTxt}. Прогнозы записываются по замеченным атакам и сверяются с летописью.</div>`);
       if (a.checks && a.checks.length) {
         const lines = a.checks.slice(-5).reverse().map(c => `${c.ok ? "✅" : "❌"} ход ${c.day}: ${c.realm} → ${c.target} · прогноз «${c.pred ? "победа" : "поражение"}», факт «${c.actual ? "победа" : "поражение"}»`);
         parts.push(`<details class="rmb-units-all"><summary>Последние проверки прогнозов (${a.checks.length})</summary><div class="rmb-details">${lines.map(esc).join("\n")}</div></details>`);
@@ -1808,6 +2103,82 @@
     } else {
       parts.push('<div class="rmb-legend">📐 Точность прогноза появится, когда замеченные атаки сверятся с исходами боёв в летописи.</div>');
     }
+    return parts.join("");
+  }
+
+  function renderSiegesHtml(s) {
+    if (!s) return "";
+    const parts = ['<div class="rmb-section-title">🏰 Осады и приказы войску <span class="rmb-tiny">раунды · давление на укрепления · советы</span></div>'];
+    if (!s.list.length) {
+      parts.push('<div class="rmb-empty">Активных осад сейчас нет.</div>');
+      return parts.join("");
+    }
+    const labels = { assault: "⚔ Штурм", hold: "🏰 Продолжать осаду", rest: "⛺ Отдых", retreat: "↩ Отступить" };
+    for (const it of s.own) {
+      const cur = labels[it.order] || it.order;
+      const btns = ["assault", "hold", "rest", "retreat"].map(ch => `<button type="button" class="rmb-btn" data-rmb-act="siege" data-id="${esc(it.id)}" data-choice="${ch}">${labels[ch]}</button>`).join(" ");
+      parts.push(`<div class="rmb-unit-card">
+        <div class="rmb-unit-head"><span class="rmb-unit-name">Осада #${esc(it.id)} · ${esc(it.targetName)}</span><span class="rmb-badge war">наша осада</span><span class="rmb-unit-avail ok">раунд ${it.rounds}/3</span></div>
+        <div class="rmb-unit-stats">Давление на укрепления: ${it.pressure}/2 · приказ: ${esc(cur)}${it.fort ? ` · острог ${it.fort}` : ""}${it.ratio != null ? ` · перевес ×${esc(fmt2(it.ratio))}` : ""}${it.retreating ? " · отступает" : ""}</div>
+        <div class="rmb-unit-stats">${esc(it.advice)}</div>
+        <div class="rmb-set-actions" style="margin-top:6px">${it.retreating ? "" : btns}</div>
+      </div>`);
+    }
+    for (const it of s.defending) {
+      const btn = it.breakout_pending ? '<span class="rmb-tag">Снятие осады уже назначено</span>' : `<button type="button" class="rmb-btn" data-rmb-act="siegebreak" data-id="${esc(it.id)}">Попытаться снять осаду · ⚡1 ОД</button>`;
+      parts.push(`<div class="rmb-unit-card">
+        <div class="rmb-unit-head"><span class="rmb-unit-name">Осада #${esc(it.id)} · ${esc(it.targetName)}</span><span class="rmb-badge warn">наша область под осадой</span><span class="rmb-unit-avail ok">раунд ${it.rounds}/3</span></div>
+        <div class="rmb-unit-stats">Враг: ${esc(it.realmName)} · давление ${it.pressure}/2${it.ratio != null ? ` · наша рать к походу ×${esc(fmt2(it.ratio))}` : ""}</div>
+        <div class="rmb-unit-stats">${esc(it.advice)}</div>
+        <div class="rmb-set-actions" style="margin-top:6px">${btn}</div>
+      </div>`);
+    }
+    if (s.other.length) {
+      const lines = s.other.map(it => `${it.realmName} осаждает ${it.targetName} · раунд ${it.rounds}/3 · давление ${it.pressure}/2`);
+      parts.push(`<details class="rmb-units-all"><summary>Чужие осады (${s.other.length})</summary><div class="rmb-details">${lines.map(esc).join("\n")}</div></details>`);
+    }
+    return parts.join("");
+  }
+
+  function renderThreatsHtml(th) {
+    if (!th) return "";
+    const parts = ['<div class="rmb-section-title">⚔ Угрозы и дипломатия <span class="rmb-tiny">кто сильнее, где граница, кто под ударом</span></div>'];
+    parts.push(`<div class="rmb-adv-note">Наша рать ≈${esc(fmt1(th.myArmy))} сотен · флот ${esc(fmt1(th.myFleet))} · атак на нас: ${th.attacksOnUs} · на союзников: ${th.allyUnderAttack} · чужих атак всего: ${th.attacksOnOthers}.</div>`);
+    if (th.wars.length) {
+      for (const w of th.wars) {
+        const lvl = w.threatScore >= 2.5 ? "высокая" : w.threatScore >= 1.4 ? "средняя" : "низкая";
+        const cls = w.threatScore >= 2.5 ? "war" : w.threatScore >= 1.4 ? "warn" : "uni";
+        const facts = [];
+        facts.push(`армия ≈${fmt1(w.army)} сотен${th.myArmy ? ` (${w.army > th.myArmy ? "больше" : "меньше"} нашей ≈${fmt1(th.myArmy)})` : ""}`);
+        facts.push(`флот ${fmt1(w.fleet)} · областей ${fmt1(w.provs)}`);
+        if (w.growth != null) facts.push(`рост армии за сутки: ${w.growth > 0 ? "+" : ""}${Math.round(w.growth * 100)}%`);
+        if (w.borderCount) facts.push(`граничит с нами: ${w.borderCount} обл. (${w.borderNames.join(", ")})`);
+        if (w.offensives) facts.push(`походов: ${w.offensives}${w.onUs ? `, на нас: ${w.onUs}` : ""}`);
+        if (w.avgDef != null) facts.push(`средняя защита по летописи ≈${fmt1(w.avgDef)}${w.ratio != null ? ` → наша атака ×${fmt2(w.ratio)}` : ""}`);
+        parts.push(`<div class="rmb-unit-card">
+          <div class="rmb-unit-head"><span class="rmb-unit-name">${esc(w.name)}</span><span class="rmb-badge ${cls}">угроза: ${lvl}</span>${w.onUs ? '<span class="rmb-badge war">атакует нас</span>' : ""}</div>
+          <div class="rmb-unit-stats">${esc(facts.join(" · "))}</div>
+        </div>`);
+      }
+    } else parts.push('<div class="rmb-legend">Войн сейчас нет — внешних военных угроз не видно.</div>');
+    if (th.allies.length) {
+      parts.push(`<div class="rmb-legend">🤝 Союзники: ${th.allies.map(a => `${esc(a.name)} ≈${esc(fmt1(a.army))}${a.underAttack ? ` ⚠ под атакой (${a.underAttack})` : ""}`).join(" · ")}</div>`);
+    }
+    return parts.join("");
+  }
+
+  function renderFuturePlanHtml(fp) {
+    if (!fp) return "";
+    const parts = ['<div class="rmb-section-title">🗓 План на 3 хода <span class="rmb-tiny">прогноз по доходу и ОД; без событий, рынка и походов</span></div>'];
+    parts.push(`<div class="rmb-adv-note">Сейчас ОД ${esc(fmt1(fp.apNow))}/${esc(fmt1(fp.apMax))} · восстановление +${esc(fmt1(fp.regen))} ОД/ход · ресурсы считаются по текущему балансу.</div>`);
+    for (const d of fp.days) {
+      const head = `<div class="rmb-unit-head"><span class="rmb-unit-name">Ход ${esc(d.day)}${d.n === 1 ? " · сейчас" : ` · через ${d.n - 1} х.`}</span><span class="rmb-badge uni">ОД ${esc(fmt1(d.apStart))} → ${esc(fmt1(d.apEnd))}</span></div>`;
+      let body;
+      if (!d.steps.length) body = '<div class="rmb-unit-why">Свободных действий по плану нет — копим ресурсы/ОД.</div>';
+      else body = `<ol class="rmb-plan">${d.steps.map(s => `<li class="rmb-plan-item"><div class="rmb-plan-body"><b>${esc(s.desc)}</b><div class="rmb-plan-detail">${esc(s.costText)}${s.note ? " · " + esc(s.note) : ""}</div></div></li>`).join("")}</ol>`;
+      parts.push(`<div class="rmb-unit-card">${head}${body}</div>`);
+    }
+    if (fp.pending) parts.push(`<div class="rmb-legend">Ещё целей в очереди: ${fp.pending} — перенесены за пределы трёх ходов.</div>`);
     return parts.join("");
   }
 
@@ -1916,9 +2287,15 @@
       action = `<div class="rmb-def-line rmb-muted">🛡 ${esc(d.line)}</div>`;
     }
 
+    const mineRealm = g.me && g.me.realm ? g.me.realm.id : null;
+    const enemyMarching = c.realm !== mineRealm && realm && realm.rel === "war" && c.status === "marching" && !c.retreating;
+    const apNow = Number(g.me && g.me.realm && g.me.realm.ap) || 0;
+    const interceptBtn = enemyMarching ? `<div class="rmb-adv-note">🛡 <b>Перехват:</b> враг идёт ${c.use_water ? "морем" : "по суше"}${c.eta != null ? `, ~${c.eta} х. до цели` : ""}. Перехват стоит ⚡1 ОД${apNow < 1 ? " (сейчас ОД не хватает)" : ""}. <button type="button" class="rmb-act-btn" data-rmb-act="intercept" data-id="${esc(c.id)}">Перехватить в пути</button></div>` : "";
     const det = [];
     det.push(`Состав: ${fmtUnits(data, g, c.units)}`);
     if (sub.length) det.push(`Отряды: ${sub.join(" · ")}`);
+    const rNames = (c.path || []).map(id => provName(data, id));
+    if (rNames.length) det.push(`Маршрут: ${rNames.join(" → ")}${c.eta != null ? ` · осталось ~${c.eta} х.` : ""}${c.use_water ? " · по воде" : " · по суше"}`);
     const rline = [`Держава: ${realm ? realm.name : c.realm}${relTxt ? ` [${relTxt}]` : ""}`];
     if (realm && realm.army != null) rline.push(`рать ≈${fmt1(realm.army)} сотен (оценка)`);
     if (realm && realm.fleet != null) rline.push(`флот ${fmt1(realm.fleet)}`);
@@ -1963,6 +2340,7 @@
   </div>
   <div class="rmb-target">${ownerBadge} <span class="rmb-badge">${esc(t.terrain)}</span>${fortBadge ? ` ${fortBadge}` : ""}${featBadges.length ? " " + featBadges.join(" ") : ""}</div>
   ${action}
+  ${interceptBtn}
   <details>
     <summary>Подробнее</summary>
     <div class="rmb-details">${det.map(esc).join("\n")}</div>
@@ -2018,6 +2396,7 @@
       updateMktHistory(g);
       updateDayHistory(g);
       updateEconHistory(g);
+      updateRealmHistory(g);
       if (!st.chronicle || Date.now() - (st.chronoAt || 0) > 60000) {
         const ch = await getChronicle();
         if (ch) { st.chronicle = ch; st.chronoAt = Date.now(); }
@@ -2058,6 +2437,14 @@
       st.planner = pl; st.recon = rc;
       st.plannerHtml = pl ? renderPlannerHtml(pl) : "";
       st.reconHtml = rc ? renderReconHtml(rc) : "";
+      let sg = null, th = null, fp = null;
+      try { sg = siegeModel(data, g, st.insights); } catch (e) { sg = null; log("Осады: " + (e.message || e)); }
+      try { th = threatModel(data, g, foreign, st.insights); } catch (e) { th = null; log("Угрозы: " + (e.message || e)); }
+      try { fp = futurePlanModel(data, g, adv, pl); } catch (e) { fp = null; log("План на ходы: " + (e.message || e)); }
+      st.siegeModel = sg; st.threatModel = th; st.futureModel = fp;
+      st.siegesHtml = sg ? renderSiegesHtml(sg) : "";
+      st.threatsHtml = th ? renderThreatsHtml(th) : "";
+      st.futureHtml = fp ? renderFuturePlanHtml(fp) : "";
       st.cardsHtml = foreign.map(c => campaignHtml(data, g, c, st.insights)).join("");
       st.lastDay = g.day;
       st.lastTick = new Date().toLocaleTimeString("ru-RU");
@@ -2080,6 +2467,9 @@
     if (st.ui.techs) st.ui.techs.innerHTML = st.techsHtml || "";
     if (st.ui.planner) st.ui.planner.innerHTML = st.plannerHtml || "";
     if (st.ui.recon) st.ui.recon.innerHTML = st.reconHtml || "";
+    if (st.ui.threats) st.ui.threats.innerHTML = st.threatsHtml || "";
+    if (st.ui.sieges) st.ui.sieges.innerHTML = st.siegesHtml || "";
+    if (st.ui.future) st.ui.future.innerHTML = st.futureHtml || "";
     if (st.ui.list) {
       const head = `<div class="rmb-section-title">🚩 Чужие походы <span class="rmb-tiny">${st.currentCount ? `${st.currentCount} на радаре` : ""}</span></div>`;
       const body = st.cardsHtml || '<div class="rmb-empty">Чужих походов сейчас нет — можно спокойно заниматься хозяйством 🌿</div>';
@@ -2289,6 +2679,102 @@
     await tick();
   }
 
+  async function executeIntercept(id) {
+    if (st.busy) return;
+    const g = st.lastG;
+    const c = g && g.world && g.world.campaigns ? g.world.campaigns.find(x => String(x.id) === String(id)) : null;
+    if (!c) { log("Поход уже завершён"); return; }
+    const realm = (g.world.realms || []).find(r => r.id === c.realm);
+    const ok = await askConfirm(`Перехватить поход #${c.id} (${realm ? realm.name : c.realm} → ${provName(st.staticData || {}, c.target)})? В бой пойдёт вся доступная рать. Стоимость: 1 ОД.`);
+    if (!ok) return;
+    st.busy = true;
+    try {
+      const res = await doGameAction("intercept", { campaign_id: Number(c.id), units: g.me.realm.army || {} });
+      log(res && res.ok ? "Перехват: " + (res.msg || "отправлен") : "Перехват не вышел: " + ((res && res.msg) || "ошибка"));
+    } catch (e) {
+      log("Ошибка перехвата: " + (e.message || e));
+    } finally {
+      st.busy = false;
+      await tick();
+    }
+  }
+
+  async function executeSiegeOrder(id, choice) {
+    if (st.busy) return;
+    const g = st.lastG;
+    const c = g && g.world && g.world.campaigns ? g.world.campaigns.find(x => String(x.id) === String(id)) : null;
+    if (!c) { log("Осада уже завершена"); return; }
+    const labels = { assault: "⚔ Штурм", hold: "🏰 Продолжать осаду", rest: "⛺ Отдых", retreat: "↩ Отступить" };
+    if (!labels[choice]) return;
+    const ok = await askConfirm(`Отдать приказ войску #${c.id} (${provName(st.staticData || {}, c.target)}): «${labels[choice]}»?`);
+    if (!ok) return;
+    st.busy = true;
+    try {
+      const res = await doGameAction("siege_order", { campaign_id: Number(c.id), expected_day: Number(g.day), confirm: true, choice });
+      log(res && res.ok ? `Приказ отдан: ${labels[choice]}${res.msg ? " — " + res.msg : ""}` : "Приказ не прошёл: " + ((res && res.msg) || "ошибка"));
+    } catch (e) {
+      log("Ошибка приказа: " + (e.message || e));
+    } finally {
+      st.busy = false;
+      await tick();
+    }
+  }
+
+  async function executeSiegeBreak(id) {
+    if (st.busy) return;
+    const g = st.lastG;
+    const c = g && g.world && g.world.campaigns ? g.world.campaigns.find(x => String(x.id) === String(id)) : null;
+    if (!c) { log("Осада уже завершена"); return; }
+    const ok = await askConfirm("Попытаться снять осаду? Свободные сухопутные отряды попробуют отбить врага на следующем ходу. Цена 1 ОД.");
+    if (!ok) return;
+    st.busy = true;
+    try {
+      const res = await doGameAction("siege_breakout", { campaign_id: Number(c.id), expected_day: Number(g.day), confirm: true });
+      log(res && res.ok ? "Снятие осады: " + (res.msg || "назначено") : "Снять осаду не вышло: " + ((res && res.msg) || "ошибка"));
+    } catch (e) {
+      log("Ошибка снятия осады: " + (e.message || e));
+    } finally {
+      st.busy = false;
+      await tick();
+    }
+  }
+
+  async function executeDeficitBuys() {
+    if (st.busy) return;
+    const m = st.advModel;
+    const buys = m && m.deficitBuys || [];
+    if (!buys.length) { log("Докупать дефицит сейчас нечего"); return; }
+    const g = st.lastG;
+    const apNow = Number(g && g.me && g.me.realm && g.me.realm.ap) || 0;
+    if (apNow + 1e-9 < buys.length) {
+      log(`Не хватает ОД для докупки: нужно ${buys.length}, сейчас ${fmt1(apNow)} — попробуйте после восстановления ОД`);
+      return;
+    }
+    const lines = buys.map(b => `• ${b.name} ×${fmt1(b.qty)} по ${fmt2(b.price)} сер. = ${fmt1(b.cost)} сер.`).join("\n");
+    const ok = await askConfirm(`Докупить дефицит по рынку?\n${lines}\n\nИтого ≈ ${fmt1(m.deficitTotal)} сер. · ${buys.length} ОД. Покупки идут по очереди; при ошибке — остановка.`);
+    if (!ok) return;
+    st.busy = true;
+    let done = 0;
+    try {
+      for (const b of buys) {
+        const qr = await fetch("/api/commerce/quote", { method: "POST", headers, body: JSON.stringify({ res: b.res, side: "buy", amount: b.qty }) });
+        const qd = await qr.json();
+        if (!qd.ok || !qd.quote) { log("Докупить: не удалось получить цену — " + (qd.msg || "ошибка")); break; }
+        const q = qd.quote;
+        const ad = await doGameAction("market", { res: b.res, side: "buy", amount: q.amount, quote_id: q.quote_id, confirm: true });
+        if (ad && ad.ok) { done++; log(`ДОКУПЛЕНО: ${ad.msg || (b.name + " ×" + fmt1(q.amount))}`); }
+        else { log("Докупить не вышло: " + ((ad && ad.msg) || "ошибка")); break; }
+        await sleep(250);
+      }
+      if (done === buys.length) log(`Докупка дефицита выполнена: ${done}/${buys.length}`);
+    } catch (e) {
+      log("Ошибка докупки: " + (e.message || e));
+    } finally {
+      st.busy = false;
+      await tick();
+    }
+  }
+
   function setTab(tab) {
     st.tab = tab;
     saveLSStr("rmb-tab", tab);
@@ -2319,6 +2805,10 @@
       if (act === "plan") executePlanStep(Number(actBtn.getAttribute("data-step")));
       else if (act === "all") executeWholePlan();
       else if (act === "buy") executeBuy(actBtn.getAttribute("data-res"), Number(actBtn.getAttribute("data-qty")));
+      else if (act === "intercept") executeIntercept(actBtn.getAttribute("data-id"));
+      else if (act === "siege") executeSiegeOrder(actBtn.getAttribute("data-id"), actBtn.getAttribute("data-choice"));
+      else if (act === "siegebreak") executeSiegeBreak(actBtn.getAttribute("data-id"));
+      else if (act === "deficits") executeDeficitBuys();
     }
   }
 
@@ -2433,7 +2923,7 @@
 .rmb-tab.on{background:#3c2414;color:#fdf6e3;border-color:#3c2414}
 .rmb-tab-panel{display:none;flex-direction:column;gap:12px}
 .rmb-tab-panel.on{display:flex}
-.rmb-summary,.rmb-units,.rmb-equipment,.rmb-buildings,.rmb-techs,.rmb-planner,.rmb-list,.rmb-recon,.rmb-economy{display:flex;flex-direction:column;gap:8px}
+.rmb-summary,.rmb-units,.rmb-equipment,.rmb-buildings,.rmb-techs,.rmb-planner,.rmb-list,.rmb-recon,.rmb-economy,.rmb-future,.rmb-threats,.rmb-sieges{display:flex;flex-direction:column;gap:8px}
 .rmb-styles{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px}
 .rmb-style{border:1px solid #d9c08a;background:#fffdf5;border-radius:999px;padding:3px 8px;font-size:11px;font-weight:600;color:#5a4a36}
 .rmb-style.on{background:#3c2414;color:#fdf6e3;border-color:#3c2414}
@@ -2573,6 +3063,8 @@
     if (!Array.isArray(st.predictions)) st.predictions = [];
     st.accuracy = loadLS("rmb-accuracy-v1", { total: 0, correct: 0, checks: [] });
     if (!st.accuracy || typeof st.accuracy !== "object") st.accuracy = { total: 0, correct: 0, checks: [] };
+    st.realmHistory = loadLS("rmb-realm-history-v1", { days: {} });
+    if (!st.realmHistory || typeof st.realmHistory !== "object" || !st.realmHistory.days) st.realmHistory = { days: {} };
 
     const root = document.createElement("div");
     root.id = "rmb-root";
@@ -2625,7 +3117,10 @@
     const economy = document.createElement("div");
     economy.id = "rmb-economy";
     economy.className = "rmb-economy";
-    panelAdv.append(advisor, economy);
+    const future = document.createElement("div");
+    future.id = "rmb-future";
+    future.className = "rmb-future";
+    panelAdv.append(advisor, economy, future);
 
     const summary = document.createElement("div");
     summary.id = "rmb-summary";
@@ -2653,11 +3148,17 @@
     const list = document.createElement("div");
     list.id = "rmb-list";
     list.className = "rmb-list";
-    panelCamp.append(planner, list);
+    const sieges = document.createElement("div");
+    sieges.id = "rmb-sieges";
+    sieges.className = "rmb-sieges";
+    panelCamp.append(sieges, planner, list);
 
     const recon = document.createElement("div");
     recon.id = "rmb-recon";
     recon.className = "rmb-recon";
+    const threats = document.createElement("div");
+    threats.id = "rmb-threats";
+    threats.className = "rmb-threats";
     const logsWrap = document.createElement("details");
     logsWrap.className = "rmb-logs-wrap";
     const logsSum = document.createElement("summary");
@@ -2666,7 +3167,7 @@
     logs.id = "rmb-logs";
     logs.className = "rmb-details rmb-logs-body";
     logsWrap.append(logsSum, logs);
-    panelRecon.append(recon, logsWrap);
+    panelRecon.append(threats, recon, logsWrap);
 
     const curS = getSettings();
     panelSettings.innerHTML = `
@@ -2758,7 +3259,7 @@
     st.ui = {
       root, panel, status, body, tabBtns,
       panels: { adv: panelAdv, army: panelArmy, build: panelBuild, camp: panelCamp, recon: panelRecon, settings: panelSettings },
-      advisor, economy, summary, units, equipment, buildings, techs, planner, list, recon, logs, toggle, autoChk, autoTxt
+      advisor, economy, future, summary, units, equipment, buildings, techs, sieges, planner, list, threats, recon, logs, toggle, autoChk, autoTxt
     };
     const setEl = id => root.querySelector("#" + id);
     const elGrain = setEl("rmb-set-grain"), elPrice = setEl("rmb-set-price"), elSilver = setEl("rmb-set-silver");
