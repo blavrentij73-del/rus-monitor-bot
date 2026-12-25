@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Русь. Время Орды — мобильный монитор-бот
 // @namespace    local.rus-monitor
-// @version      1.1.0
+// @version      1.1.1
 // @description  Чужие походы из /api/state + расчёт натиска/обороны, оценка защитников и целей + опциональная автоторговля
 // @match        https://rus.peterson.website/web/*
 // @include      https://rus.peterson.website:2087/web/*
@@ -197,7 +197,7 @@
         kind: "reb",
         atk,
         def,
-        line: `Защитники: гарнизон мятежников ${fmt1(t.gar)} сотен ополчения · ⚔ ≈${fmt1(atk)} / 🛡 ≈${fmt1(def)} (${fortNote})`
+        line: `Защитники: гарнизон мятежников ${fmt1(t.gar)} сотен ополчения · ⚔ ≈${fmt1(atk)} / 🛡 ≈${fmt1(def)} (${fortNote}) · плюс местное ополчение (до боя неизвестно)`
       };
     }
     if (t.self) {
@@ -240,7 +240,7 @@
 
     const rel = relLabel(realm && realm.rel);
     const rline = [`  Держава: ${realm ? realm.name : c.realm}${rel ? ` [${rel}]` : ""}`];
-    if (realm && realm.army != null) rline.push(`вся рать ${fmt1(realm.army)} сотен`);
+    if (realm && realm.army != null) rline.push(`рать ≈${fmt1(realm.army)} сотен (оценка)`);
     if (realm && realm.fleet != null) rline.push(`флот ${fmt1(realm.fleet)}`);
     if (realm && realm.transport != null) rline.push(`обоз ${fmt1(realm.transport)}`);
     lines.push(rline.join(" · "));
@@ -256,7 +256,7 @@
       if (d.def != null && d.def > 0 && p.landCount > 0) {
         const ratio = p.atk / d.def;
         const verdict = ratio >= 1 ? `перевес атакующего ×${fmt2(ratio)}` : `перевес защитника ×${fmt2(1 / ratio)}`;
-        lines.push(`  Оценка боя (база, без бонусов): натиск ${fmt1(p.atk)} против обороны ${fmt1(d.def)} → ${verdict}`);
+        lines.push(`  Оценка боя (база, без бонусов и местного ополчения): натиск ${fmt1(p.atk)} против обороны ${fmt1(d.def)} → ${verdict}`);
       }
     } else if (c.mode === "reinforce") {
       const where = t.self ? "в вашу область" : (t.reb ? "мятежникам" : `в область державы ${t.ownerName}`);
