@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Русь. Время Орды — мобильный монитор-бот
 // @namespace    local.rus-monitor
-// @version      1.5.0
+// @version      1.5.1
 // @description  Монитор и советник стратега: прогноз боя по летописи, планировщик походов, выполнение шагов с подтверждением, умные закупки, разведка, экономика, вкладки и PWA
 // @match        https://rus.peterson.website/web/*
 // @include      https://rus.peterson.website:2087/web/*
@@ -939,9 +939,10 @@
       const miss = [];
       for (const [r, v] of Object.entries(cost)) { const have = Number(res[r]) || 0; if (have + 1e-9 < Number(v)) miss.push(`${fmt1(Number(v) - have)} ${RES_LABEL[r] || r}`); }
       const techNote = `Для «${wb.name}» нужна технология «${wt.name}»${miss.length ? " — не хватает: " + miss.join(", ") : " (можно исследовать)"}.`;
-      winterTip = wp && !wp.ready ? `Зимние припасы: ${wp.reason || "не готовы"}. ${techNote}` : `Зимние припасы: ${techNote}`;
+      const reason = String(wp && wp.reason || "не готовы").replace(/\.+$/, "");
+      winterTip = wp && !wp.ready ? `Зимние припасы: ${reason}. ${techNote}` : `Зимние припасы: ${techNote}`;
     } else if (wb && (me.realm.techs || []).includes(wb.req_tech)) {
-      if (wp && !wp.ready) winterTip = `Зимние припасы: ${wp.reason || "не готовы"}.`;
+      if (wp && !wp.ready) winterTip = `Зимние припасы: ${String(wp.reason || "не готовы").replace(/\.+$/, "")}.`;
       else if (wp && !wp.prepared) winterTip = "Зимние припасы не заготовлены — их заготавливают осенью, и они снижают расход зерна зимой на 20%.";
       else if (wp && wp.prepared) winterTip = "Зимние припасы заготовлены — зимой расход зерна снижен.";
     }
