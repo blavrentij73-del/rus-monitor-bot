@@ -38,6 +38,13 @@
     history: [],
     mktHistory: { days: {} },
     econHistory: { days: {} },
+    realmHistory: { days: {} },
+    routesHtml: "",
+    siegesHtml: "",
+    plan5Html: "",
+    threatsHtml: "",
+    strategy: null,
+    routeCache: null,
     settings: null,
     lastG: null,
     lastSm: null,
@@ -391,6 +398,23 @@
       days[String(g.day)] = snap;
       const ks = Object.keys(days).map(Number).sort((a, b) => a - b);
       while (ks.length > 15) delete days[ks.shift()];
+      saveLS("rmb-realm-history-v1", st.realmHistory);
+    } catch (e) {}
+  }
+
+  function updateRealmHistory(g) {
+    try {
+      const realms = (g.world && g.world.realms) || [];
+      if (!st.realmHistory || typeof st.realmHistory !== "object") st.realmHistory = { days: {} };
+      const days = st.realmHistory.days || (st.realmHistory.days = {});
+      const snap = {};
+      for (const r of realms) {
+        if (!r || !r.id) continue;
+        snap[r.id] = { army: Number(r.army) || 0, fleet: Number(r.fleet) || 0, provs: Number(r.provs) || 0, rel: r.rel || "", name: r.name || r.id };
+      }
+      days[String(g.day)] = snap;
+      const ks = Object.keys(days).map(Number).sort((a, b) => a - b);
+      while (ks.length > 20) delete days[ks.shift()];
       saveLS("rmb-realm-history-v1", st.realmHistory);
     } catch (e) {}
   }
@@ -1114,7 +1138,7 @@
     const num = x => { if (typeof x === "number") return x; const m = String(x == null ? "" : x).replace(",", ".").match(/-?\d+(?:\.\d+)?/); return m ? parseFloat(m[0]) : 0; };
     const partVal = (parts, name) => { const e = (parts || []).find(p => p && p[0] === name); return e ? e[1] : null; };
     const sumUnits = o => Object.values(o || {}).reduce((a, v) => a + (Number(v) || 0), 0);
-    const attSamples = [], defSamples = [], rebelDefSamples = [], byAtt = {}, byDef = {}, defPowByRealm = {}, attPowByRealm = {}, rebelMilitia = [], winLoss = [], loseLoss = [];
+    const attSamples = [], defSamples = [], rebelDefSamples = [], byAtt = {}, byDef = {}, defPowByRealm = {}, attPowByRealm = {}, rebelMilitia = [], winLoss = [], loseLoss = [], recentAtt = [], recentDef = [];
     const push = (map, id, val) => { if (!id || !(val > 0)) return; (map[id] = map[id] || []).push(val); };
     for (const b of battles || []) {
       if (!b) continue;
@@ -1123,13 +1147,13 @@
       if (b.attacker && num(pw[0]) > 0) push(attPowByRealm, b.attacker, num(pw[0]));
       if (b.defender && num(pw[1]) > 0) push(defPowByRealm, b.defender, num(pw[1]));
       const attBase = num(partVal(ap, "Войско"));
-      if (attBase > 0 && num(pw[0]) > 0) { const r = num(pw[0]) / attBase; if (r > 0.3 && r < 6) { attSamples.push(r); push(byAtt, b.attacker, r); } }
+      if (attBase > 0 && num(pw[0]) > 0) { const r = num(pw[0]) / attBase; if (r > 0.3 && r < 6) { attSamples.push(r); recentAtt.push(r); push(byAtt, b.attacker, r); } }
       let defBase = 0, has = false;
       const dv = partVal(dp, "Войско"); if (dv != null && num(dv) > 0) { defBase += num(dv); has = true; }
       const mv = partVal(dp, "Местное ополчение"); if (mv != null && num(mv) > 0) { defBase += num(mv); has = true; }
       if (has && num(pw[1]) > 0) {
         const r = num(pw[1]) / defBase;
-        if (r > 0.3 && r < 6) { defSamples.push(r); if (!b.defender) rebelDefSamples.push(r); else push(byDef, b.defender, r); }
+        if (r > 0.3 && r < 6) { defSamples.push(r); recentDef.push(r); if (!b.defender) rebelDefSamples.push(r); else push(byDef, b.defender, r); }
       }
       if (!b.defender && b.militia > 0) { const pre = sumUnits(b.def_units) + sumUnits(b.def_lost); if (pre > 0) rebelMilitia.push(Number(b.militia) / pre); }
       const attPre = sumUnits(b.att_units), attL = sumUnits(b.att_lost);
@@ -1147,14 +1171,18 @@
       avgDefPow: avgNum(defSamples.map(r => r)) || 0,
       militiaRatio: Math.max(0.25, Math.min(0.5, avgNum(rebelMilitia) || 0.37)),
       winnerLoss: wl != null ? wl : 0.15,
-      loserLoss: ll != null ? ll : 0.4
+      loserLoss: ll != null ? ll : 0.4,
+      recentAtt: avgNum(recentAtt.slice(-12)) || avgNum(attSamples) || 1.8,
+      recentDef: avgNum(recentDef.slice(-12)) || avgNum(defSamples) || 1.3,
+      recentN: Math.min(12, Math.max(attSamples.length, defSamples.length))
     };
   }
 
   function forecastForAttack(data, g, c, p, t, insights) {
     if (!insights || !(p.landCount > 0)) return null;
     const realmHist = insights.byAtt[c.realm] || [];
-    const attMult = realmHist.length ? avgNum(realmHist) : insights.avgAtt;
+    const recentHist = realmHist.slice(-5);
+    const attMult = recentHist.length ? avgNum(recentHist) : (insights.recentAtt || insights.avgAtt);
     let attPower = p.atk * attMult;
     let penaltyNote = "";
     if (c.use_water && (c.mode === "attack" || c.mode === "amphibious")) {
@@ -1179,9 +1207,10 @@
     } else if (t.ownerId) {
       const arr = insights.defPowByRealm && insights.defPowByRealm[t.ownerId];
       if (arr && arr.length) {
-        defPower = avgNum(arr) * (t.fort ? fm : 1);
+        const rec = arr.slice(-5);
+        defPower = avgNum(rec) * (t.fort ? fm : 1);
         defSample = arr.length;
-        defNote = `средняя защита державы ${t.ownerName} по летописи (боёв: ${arr.length})${t.fort ? ` · острог ×${fmt2(fm)}` : ""}`;
+        defNote = `средняя защита державы ${t.ownerName} по летописи (боёв: ${arr.length}, учтены последние ${rec.length})${t.fort ? ` · острог ×${fmt2(fm)}` : ""}`;
       } else return null;
     }
     if (!(defPower > 0)) return null;
@@ -1494,8 +1523,9 @@
       add({ key, desc: stepDescribe(stp), cost: stepCostObj(stp), ap: 1, note: "из плана «Совет»" });
     }
     const apAttack = Number(data.rules && data.rules.ap_cost && data.rules.ap_cost.attack) || 2;
-    if (pl && pl.targets) for (const t of pl.targets.slice(0, 2)) {
-      add({ key: "attack:" + t.id, desc: `Поход: ${t.name} (${t.kind === "war" ? "война · " + t.ownerName : "мятежники"}) — перевес ×${fmt2(t.ratio)}, ${t.difficulty}`, cost: {}, ap: apAttack, note: `отряд: ${(t.chosenList || []).map(x => x.name + " ×" + x.n).join(", ") || "—"} · ~${t.hops != null ? t.hops + " перех." : "далеко"}` });
+    if (pl && pl.targets) {
+      const atkTargets = pl.targets.slice().sort((a, b) => ((b.ratio >= 1 ? 1 : 0) - (a.ratio >= 1 ? 1 : 0)) || (b.ratio - a.ratio) || (b.value - a.value)).slice(0, 2);
+      for (const t of atkTargets) add({ key: "attack:" + t.id, desc: `Поход: ${t.name} (${t.kind === "war" ? "война · " + t.ownerName : "мятежники"}) — перевес ×${fmt2(t.ratio)}, ${t.difficulty}`, cost: {}, ap: apAttack, note: `отряд: ${(t.chosenList || []).map(x => x.name + " ×" + x.n).join(", ") || "—"} · ~${t.hops != null ? t.hops + " перех." : "далеко"}` });
     }
     if (adv && adv.equipment && adv.equipment.list) for (const e of adv.equipment.list) add({ key: "equip:" + e.key, desc: `Улучшить снаряжение «${e.name}» до ур. ${e.nextLevel}`, cost: e.cost || {}, ap: 1, note: "снаряжение" });
     if (adv && adv.buildings && adv.buildings.list) for (const b of adv.buildings.list) add({ key: "build:" + b.pid + ":" + b.key, desc: `Построить «${b.name}» до ур. ${b.nextLvl} в ${b.pname}`, cost: b.cost || {}, ap: 1, note: "стройка" });
@@ -1573,26 +1603,21 @@
     const ser = f => keys.map(d => Number(hist[d][f]) || 0);
     const series = { days: keys, silver: ser("silver"), grain: ser("grain"), army: ser("army"), power: ser("power"), grainPrice: ser("grainPrice") };
     const storage = Number(eco.storage) || 0;
-    const stockSilver = Number(res.silver) || 0;
-    const forecastDays = [];
-    for (let i = 1; i <= 5; i++) {
-      const gr = stockGrain + netGrain * i;
-      forecastDays.push({
-        turn: i, day: Number(g.day || 0) + i,
-        silver: Math.max(0, stockSilver + (Number(net.silver) || 0) * i),
-        grainRaw: gr,
-        grain: storage > 0 ? Math.max(0, Math.min(storage, gr)) : Math.max(0, gr),
-        wood: Math.max(0, (Number(res.wood) || 0) + (Number(net.wood) || 0) * i),
-        iron: Math.max(0, (Number(res.iron) || 0) + (Number(net.iron) || 0) * i),
-        knowledge: Math.max(0, (Number(res.knowledge) || 0) + (Number(net.knowledge) || 0) * i)
-      });
-    }
-    const storageOverflowDay = netGrain > 0 && storage > 0 && stockGrain < storage ? Math.ceil((storage - stockGrain) / netGrain) : null;
-    const silverZeroDay = (Number(net.silver) || 0) < 0 && stockSilver > 0 ? Math.ceil(stockSilver / -(Number(net.silver) || 0)) : null;
+    const netS = Number(net.silver) || 0;
+    const netG = Number(net.grain) || 0;
+    const apCur = Number(eco.ap && eco.ap.cur) || 0;
+    const apRegen = Number(eco.ap && eco.ap.regen) || 10;
+    const apMax = Number(eco.ap && eco.ap.max) || 100;
+    const projection = [1, 2, 3, 4].map(t => ({
+      turn: t,
+      silver: Math.round(((Number(res.silver) || 0) + netS * t) * 10) / 10,
+      grain: Math.round((stockGrain + netG * t) * 10) / 10,
+      ap: Math.min(apMax, Math.round((apCur + apRegen * t) * 10) / 10)
+    }));
     return {
-      nets, netSilver: Number(net.silver) || 0, tax: Number(eco.tax) || 0, food: Number(eco.food) || 0, pop: Number(eco.pop) || 0, manpower: Number(eco.manpower) || 0,
+      nets, netSilver: netS, tax: Number(eco.tax) || 0, food: Number(eco.food) || 0, pop: Number(eco.pop) || 0, manpower: Number(eco.manpower) || 0,
       season: g.season || "", month: cal.month || "", year: cal.year || "", winter: cal.winter || "", forecast: cal.forecast || "", daysToForecast, monthIndex, winterSoon,
-      stockGrain, stockSilver, netGrain, grainDays, series, storage, winterTip, forecastDays, storageOverflowDay, silverZeroDay
+      stockGrain, stockSilver: Number(res.silver) || 0, netGrain: netG, grainDays, series, storage, winterTip, projection, apCur, apRegen, apMax
     };
   }
 
