@@ -1268,7 +1268,16 @@
       });
     }
     targets.sort((a, b) => b.score - a.score);
-    const top = targets.slice(0, 6);
+    const byRatioAll = targets.slice().sort((a, b) => b.ratio - a.ratio);
+    const byValueAll = targets.slice().sort((a, b) => b.value - a.value);
+    const top = [];
+    const addTop = t => { if (t && !top.some(x => x.id === t.id)) top.push(t); };
+    targets.slice(0, 5).forEach(addTop);
+    byRatioAll.filter(t => t.ratio >= 1).slice(0, 2).forEach(addTop);
+    byValueAll.slice(0, 2).forEach(addTop);
+    const brief = t => ({ id: t.id, name: t.name, kind: t.kind, ownerName: t.ownerName, ratio: t.ratio, value: t.value, valueLabel: t.valueLabel, difficulty: t.difficulty, hops: t.hops });
+    const easyTop = byRatioAll.filter(t => t.ratio >= 1).slice(0, 3).map(brief);
+    const valueTop = byValueAll.slice(0, 3).map(brief);
     const ourAttack = Number(r.attack) || comp.atk * ourAtkMult;
     const warAdvice = [];
     for (const realm of realms) {
@@ -1277,12 +1286,12 @@
       const avgDef = arr.length ? avgNum(arr) : null;
       if (avgDef && avgDef > 0) {
         const ratio = ourAttack / avgDef;
-        const best = top.find(t => t.ownerId === realm.id) || null;
+        const best = byValueAll.find(t => t.ownerId === realm.id) || null;
         const bestInfo = best ? { name: best.name, ratio: best.ratio, value: best.value, valueLabel: best.valueLabel, difficulty: best.difficulty } : null;
         warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef, battles: arr.length, ratio, pAtt: (ratio * ratio) / (ratio * ratio + 1), best: bestInfo });
       } else warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef: null, battles: 0, ratio: null, pAtt: null, best: null });
     }
-    return { targets: top, totalCandidates: targets.length, ourAtkMult, ourDefMult, warAdvice, ourAttack, accuracy: st.accuracy || null };
+    return { targets: top, easyTop, valueTop, totalCandidates: targets.length, ourAtkMult, ourDefMult, warAdvice, ourAttack, accuracy: st.accuracy || null };
   }
 
   function reconModel(data, g) {
@@ -1741,12 +1750,14 @@
       parts.push('<div class="rmb-empty">Подходящих целей сейчас нет: не хватает рати, цель слишком укреплена или по врагу нет данных летописи.</div>');
     } else {
       const byRatio = list.slice().sort((a, b) => b.ratio - a.ratio);
-      const easy = byRatio.filter(x => x.ratio >= 1).slice(0, 3);
-      const rich = list.slice().sort((a, b) => b.value - a.value).slice(0, 3);
+      const easy = planner.easyTop || byRatio.filter(x => x.ratio >= 1).slice(0, 3);
+      const rich = planner.valueTop || list.slice().sort((a, b) => b.value - a.value).slice(0, 3);
+      const brief = x => `<b>${esc(x.name)}</b>${x.kind === "war" ? ` (${esc(x.ownerName)})` : ""} — перевес ×${esc(fmt2(x.ratio))}, ${esc(x.valueLabel)}`;
       const easyTxt = easy.length
-        ? `Легче всего: ${easy.map(x => `<b>${esc(x.name)}</b> (перевес ×${esc(fmt2(x.ratio))})`).join(" · ")}.`
+        ? `Легче всего захватить: ${easy.map(brief).join(" · ")}.`
         : `Целей с перевесом ≥1 сейчас нет; ближайшая — <b>${esc(byRatio[0].name)}</b> (перевес ×${esc(fmt2(byRatio[0].ratio))}).`;
-      parts.push(`<div class="rmb-adv-note">${easyTxt}<br>Выгоднее всего: ${rich.map(x => `<b>${esc(x.name)}</b> (${esc(x.valueLabel)}, ${esc(fmt1(x.value))})`).join(" · ")}.</div>`);
+      const richTxt = rich.map(x => `<b>${esc(x.name)}</b>${x.kind === "war" ? ` (${esc(x.ownerName)})` : ""} — ${esc(x.valueLabel)} (${esc(fmt1(x.value))})`).join(" · ");
+      parts.push(`<div class="rmb-adv-note">${easyTxt}<br>Выгоднее всего: ${richTxt}.</div>`);
       for (const t of list) {
         const force = (t.chosenList || []).map(x => `${esc(x.name)} ×${x.n}`).join(" · ");
         const isWar = t.kind === "war";
