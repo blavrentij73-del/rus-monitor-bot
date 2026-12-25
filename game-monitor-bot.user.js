@@ -1411,6 +1411,11 @@
     if (Number.isFinite(morale) && ((moraleTarget != null && morale < moraleTarget * 0.75) || (moraleTarget == null && morale < 40))) {
       risks.push({ tone: "amber", text: `Дух войска низкий: ${fmt1(morale)}${moraleTarget != null ? ` при цели ${fmt1(moraleTarget)}` : ""} — рать слабее обычного.` });
     }
+    const loyalty = Number(stats.loyalty);
+    const loyaltyTarget = statTarget("loyalty");
+    if (Number.isFinite(loyalty) && ((loyaltyTarget != null && loyalty < loyaltyTarget * 0.75) || (loyaltyTarget == null && loyalty < 30))) {
+      risks.push({ tone: "amber", text: `Верность бояр низкая: ${fmt1(loyalty)}${loyaltyTarget != null ? ` при цели ${fmt1(loyaltyTarget)}` : ""} — законы и сборы могут не сработать.` });
+    }
     const favor = Number(stats.horde_favor);
     if (Number.isFinite(favor) && favor < 30) risks.push({ tone: "amber", text: `Милость Орды низкая: ${fmt1(favor)} — возможны требования и набеги.` });
     const anger = Number(me.anger);
@@ -2298,7 +2303,8 @@
 .rmb-set-row{display:flex;flex-direction:column;gap:3px;font-size:12px;color:#4a4032}
 .rmb-set-row input[type=number]{border:1px solid #c9b58a;background:#fffdf5;color:#2b1d10;border-radius:8px;padding:6px 8px;font-size:13px;width:100%;box-sizing:border-box}
 .rmb-set-check{display:flex;align-items:center;gap:7px;font-size:12.5px;color:#4a4032}
-.rmb-set-check input{width:18px;height:18px;accent-color:#3c2414}
+.rmb-set-check label{cursor:pointer;flex:1}
+.rmb-set-check input{width:18px;height:18px;accent-color:#3c2414;flex:0 0 auto}
 .rmb-set-actions{display:flex;gap:6px;flex-wrap:wrap}
 #rmb-root.rmb-big .rmb-body{font-size:15px}
 #rmb-root.rmb-big .rmb-adv-title{font-size:18px}
@@ -2519,11 +2525,11 @@
         <label class="rmb-set-row"><span>Лимит серебра на план «Совета» (0 — без лимита)</span><input type="number" id="rmb-set-silver" min="0" step="50" value="${esc(String(curS.maxSilverPerPlan))}"></label>
       </div>
       <div class="rmb-set-card">
-        <label class="rmb-set-check"><input type="checkbox" id="rmb-set-notify" ${curS.notify ? "checked" : ""}><span>Уведомления браузера (атаки, зерно, зима)</span></label>
-        <label class="rmb-set-check"><input type="checkbox" id="rmb-set-sound" ${curS.sound ? "checked" : ""}><span>Звук тревоги</span></label>
-        <label class="rmb-set-check"><input type="checkbox" id="rmb-set-dark" ${curS.dark ? "checked" : ""}><span>🌙 Тёмная тема</span></label>
-        <label class="rmb-set-check"><input type="checkbox" id="rmb-set-big" ${curS.big ? "checked" : ""}><span>🔎 Крупный шрифт</span></label>
-        <label class="rmb-set-check"><input type="checkbox" id="rmb-set-compact" ${curS.compact ? "checked" : ""}><span>📦 Компактный режим</span></label>
+        <div class="rmb-set-check"><input type="checkbox" id="rmb-set-notify" ${curS.notify ? "checked" : ""}><label for="rmb-set-notify">Уведомления браузера (атаки, зерно, зима)</label></div>
+        <div class="rmb-set-check"><input type="checkbox" id="rmb-set-sound" ${curS.sound ? "checked" : ""}><label for="rmb-set-sound">Звук тревоги</label></div>
+        <div class="rmb-set-check"><input type="checkbox" id="rmb-set-dark" ${curS.dark ? "checked" : ""}><label for="rmb-set-dark">🌙 Тёмная тема</label></div>
+        <div class="rmb-set-check"><input type="checkbox" id="rmb-set-big" ${curS.big ? "checked" : ""}><label for="rmb-set-big">🔎 Крупный шрифт</label></div>
+        <div class="rmb-set-check"><input type="checkbox" id="rmb-set-compact" ${curS.compact ? "checked" : ""}><label for="rmb-set-compact">📦 Компактный режим</label></div>
       </div>
       <div class="rmb-set-actions">
         <button type="button" class="rmb-btn" id="rmb-set-save">💾 Сохранить настройки</button>
