@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Русь. Время Орды — мобильный монитор-бот
 // @namespace    local.rus-monitor
-// @version      1.8.0
-// @description  Монитор и советник стратега: маршруты и перехваты, осады, план на 3 хода, угрозы и дипломатия, калибровка прогноза, экономический прогноз, кнопочная докупка дефицита, планировщик целей, выполнение плана, уведомления, риск-детектор, графики, настройки и PWA
+// @version      1.8.1
+// @description  Монитор и советник стратега: маршруты и перехваты, осады, план на 3 хода, угрозы с оценкой экономики и мобилизации врагов, калибровка прогноза, экономический прогноз, кнопочная докупка дефицита, планировщик целей, выполнение плана, уведомления, риск-детектор, графики, настройки и PWA
 // @match        https://rus.peterson.website/web/*
 // @include      https://rus.peterson.website:2087/web/*
 // @downloadURL  https://raw.githubusercontent.com/blavrentij73-del/rus-monitor-bot/main/game-monitor-bot.user.js
@@ -1462,6 +1462,45 @@
     const myArmy = Number(me.eco && me.eco.army) || 0;
     const myFleet = Number(me.eco && me.eco.fleet) || 0;
     const myAttack = Number(me.army_rating && me.army_rating.attack) || 0;
+    const popBy = {}, countBy = {}, devBy = {}, traktBy = {}, shipBy = {};
+    for (const pv of Object.values(prov)) {
+      if (!pv || !pv.o) continue;
+      const idr = pv.o;
+      popBy[idr] = (popBy[idr] || 0) + (Number(pv.pop) || 0);
+      countBy[idr] = (countBy[idr] || 0) + 1;
+      devBy[idr] = (devBy[idr] || 0) + (Number(pv.dev) || 0);
+      traktBy[idr] = (traktBy[idr] || 0) + (Number(pv.trakt) || 0);
+      shipBy[idr] = (shipBy[idr] || 0) + (Number(pv.shipyard) || 0);
+    }
+    const ourPop = popBy[myId] || 0;
+    const mkt = me.market || {};
+    const silverCost = cost => {
+      let total = 0;
+      for (const [k, v] of Object.entries(cost || {})) {
+        const n = Number(v) || 0;
+        if (!(n > 0)) continue;
+        if (k === "silver") { total += n; continue; }
+        const p = Number(mkt[k] && mkt[k].buy) || 0;
+        if (!(p > 0)) return null;
+        total += n * p;
+      }
+      return total;
+    };
+    const unitCosts = [];
+    for (const [k, u] of Object.entries(data.rules && data.rules.units || {})) {
+      if (!u || u.npc || u.domain !== "land" || u.kind === "transport" || k === "field_medic" || k === "field_scout") continue;
+      const sc = silverCost(u.cost);
+      if (sc > 0 && Number.isFinite(sc)) unitCosts.push({ k, name: u.name || k, cost: sc });
+    }
+    unitCosts.sort((a, b) => a.cost - b.cost);
+    const minUnit = unitCosts[0] || null;
+    const typicalUnit = unitCosts.length ? unitCosts[Math.floor(unitCosts.length / 2)] : minUnit;
+    const eco = me.eco || {};
+    const ourGrossSilver = (Number(eco.gross_tax) || 0) + (Number(eco.prod && eco.prod.silver) || 0);
+    const ourNet = Number(eco.net && eco.net.silver) || 0;
+    const ourBudget = Math.max(0, ourNet > 0 ? ourNet : ourGrossSilver * 0.25);
+    const ourRecruitHi = minUnit ? Math.floor(ourBudget / minUnit.cost) : 0;
+    const ourRecruitLo = typicalUnit ? Math.floor(ourBudget / typicalUnit.cost) : ourRecruitHi;
     const wars = realms.filter(r => r && r.id !== myId && r.rel === "war").map(r => {
       const arr = insights && insights.defPowByRealm && insights.defPowByRealm[r.id] || [];
       const avgDef = arr.length ? avgNum(arr) : null;
@@ -1473,9 +1512,27 @@
       const attacks = camps.filter(c => c.mode === "attack" || c.mode === "raid");
       let onUs = 0;
       for (const c of attacks) { if (targetInfo(data, g, c).self) onUs++; }
-      const threatScore = army / Math.max(1, myArmy) + (br.count ? 0.5 : 0) + onUs * 1.5 + (growth && growth > 0 ? Math.min(0.5, growth) : 0);
+      const pop = popBy[r.id] || 0;
+      const cnt = countBy[r.id] || 0;
+      const avgDev = cnt ? devBy[r.id] / cnt : 0;
+      const trakt = traktBy[r.id] || 0, shipyard = shipBy[r.id] || 0;
+      const popRatio = ourPop > 0 ? pop / ourPop : (myArmy > 0 ? army / myArmy : 1);
+      const devFactor = Math.max(0.3, 1 - avgDev / 100);
+      const infra = 1 + Math.min(0.25, ((trakt + shipyard) / Math.max(1, cnt)) * 0.08);
+      const econScale = popRatio * devFactor * infra;
+      const budgetEst = ourBudget * econScale;
+      const recruitHi = minUnit && budgetEst > 0 ? Math.floor(budgetEst / minUnit.cost) : 0;
+      const recruitLo = typicalUnit && budgetEst > 0 ? Math.floor(budgetEst / typicalUnit.cost) : recruitHi;
+      const recruitAvg = Math.round((recruitLo + recruitHi) / 2);
+      const potential1 = Math.round(army + recruitAvg);
+      const potential3 = Math.round(army + recruitAvg * 3);
+      const potential3Ratio = potential3 / Math.max(1, myArmy);
+      const currentRatio = army / Math.max(1, myArmy);
+      const threatScore = Math.max(currentRatio * 0.7 + potential3Ratio * 0.3, currentRatio) + (br.count ? 0.5 : 0) + onUs * 1.5 + (growth && growth > 0 ? Math.min(0.5, growth) : 0);
       return {
         id: r.id, name: r.name, army, fleet: Number(r.fleet) || 0, provs: Number(r.provs) || 0, growth,
+        pop, provCount: cnt, avgDev: Math.round(avgDev * 10) / 10, trakt, shipyard, econScale, budgetEst: Math.round(budgetEst),
+        recruitLo, recruitHi, recruitAvg, potential1, potential3, potential3Ratio,
         borderCount: br.count, borderNames: br.names, onUs, offensives: attacks.length,
         avgDef, ratio: avgDef && myAttack ? myAttack / avgDef : null, threatScore
       };
@@ -1492,7 +1549,7 @@
     }).sort((a, b) => b.army - a.army);
     const attacksOnOthers = foreign.filter(c => (c.mode === "attack" || c.mode === "raid") && !targetInfo(data, g, c).self).length;
     const attacksOnUs = foreign.filter(c => (c.mode === "attack" || c.mode === "raid") && targetInfo(data, g, c).self).length;
-    return { wars, allies, myArmy, myFleet, myAttack, attacksOnUs, attacksOnOthers, borderWarRealms: wars.filter(w => w.borderCount > 0).length, allyUnderAttack: allies.reduce((a, x) => a + x.underAttack, 0) };
+    return { wars, allies, myArmy, myFleet, myAttack, attacksOnUs, attacksOnOthers, borderWarRealms: wars.filter(w => w.borderCount > 0).length, allyUnderAttack: allies.reduce((a, x) => a + x.underAttack, 0), ourPop, ourBudget: Math.round(ourBudget), ourRecruitHi, ourRecruitLo, minUnitName: minUnit ? minUnit.name : "", typicalUnitName: typicalUnit ? typicalUnit.name : "" };
   }
 
   function futurePlanModel(data, g, adv, pl) {
@@ -2193,8 +2250,8 @@
 
   function renderThreatsHtml(th) {
     if (!th) return "";
-    const parts = ['<div class="rmb-section-title">⚔ Угрозы и дипломатия <span class="rmb-tiny">кто сильнее, где граница, кто под ударом</span></div>'];
-    parts.push(`<div class="rmb-adv-note">Наша рать ≈${esc(fmt1(th.myArmy))} сотен · флот ${esc(fmt1(th.myFleet))} · атак на нас: ${th.attacksOnUs} · на союзников: ${th.allyUnderAttack} · чужих атак всего: ${th.attacksOnOthers}.</div>`);
+    const parts = ['<div class="rmb-section-title">⚔ Угрозы и дипломатия <span class="rmb-tiny">кто сильнее, где граница, кто под ударом · с оценкой мобилизации</span></div>'];
+    parts.push(`<div class="rmb-adv-note">Наша рать ≈${esc(fmt1(th.myArmy))} сотен · флот ${esc(fmt1(th.myFleet))} · атак на нас: ${th.attacksOnUs} · на союзников: ${th.allyUnderAttack} · чужих атак всего: ${th.attacksOnOthers}.<br>Наш ориентир мобилизации: до ~${esc(fmt1(th.ourRecruitHi))} сотен/ход (осторожно ~${esc(fmt1(th.ourRecruitLo))}) при чистом доходе ≈${esc(fmt1(th.ourBudget))} сер./ход и средней цене отряда; у врагов экономика оценена по видимым населению, разорению и инфраструктуре.</div>`);
     if (th.wars.length) {
       for (const w of th.wars) {
         const lvl = w.threatScore >= 2.5 ? "высокая" : w.threatScore >= 1.4 ? "средняя" : "низкая";
@@ -2206,9 +2263,14 @@
         if (w.borderCount) facts.push(`граничит с нами: ${w.borderCount} обл. (${w.borderNames.join(", ")})`);
         if (w.offensives) facts.push(`походов: ${w.offensives}${w.onUs ? `, на нас: ${w.onUs}` : ""}`);
         if (w.avgDef != null) facts.push(`средняя защита по летописи ≈${fmt1(w.avgDef)}${w.ratio != null ? ` → наша атака ×${fmt2(w.ratio)}` : ""}`);
+        const canCatch = w.potential3Ratio > 1.1;
+        facts.push(`население ≈${fmt1(w.pop)} тыс. · областей ${fmt1(w.provCount)} · разорение ≈${fmt1(w.avgDev)}% · тракты ${fmt1(w.trakt)} · верфи ${fmt1(w.shipyard)}`);
+        facts.push(`оценка экономики: ≈${fmt1(w.budgetEst)} сер./ход (от нашего дохода ×${fmt2(w.econScale)})`);
+        facts.push(`мобилизация: до ~${fmt1(w.recruitHi)} сотен/ход (осторожно ~${fmt1(w.recruitLo)}); через 3 хода потенциал ≈${fmt1(w.potential3)} сотен (×${fmt2(w.potential3Ratio)} к нашей рати)`);
         parts.push(`<div class="rmb-unit-card">
-          <div class="rmb-unit-head"><span class="rmb-unit-name">${esc(w.name)}</span><span class="rmb-badge ${cls}">угроза: ${lvl}</span>${w.onUs ? '<span class="rmb-badge war">атакует нас</span>' : ""}</div>
+          <div class="rmb-unit-head"><span class="rmb-unit-name">${esc(w.name)}</span><span class="rmb-badge ${cls}">угроза: ${lvl}</span>${w.onUs ? '<span class="rmb-badge war">атакует нас</span>' : ""}${canCatch ? '<span class="rmb-badge warn">может догнать</span>' : ""}</div>
           <div class="rmb-unit-stats">${esc(facts.join(" · "))}</div>
+          <div class="rmb-unit-why">Мобилизация — оценка по видимым данным (население, разорение, тракты/верфи) и нашему доходу как эталону; скрытые казна и постройки врага могут изменить цифру, а людской резерв и содержание армии не учтены.</div>
         </div>`);
       }
     } else parts.push('<div class="rmb-legend">Войн сейчас нет — внешних военных угроз не видно.</div>');
