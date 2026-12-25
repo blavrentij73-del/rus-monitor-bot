@@ -1614,10 +1614,35 @@
       grain: Math.round((stockGrain + netG * t) * 10) / 10,
       ap: Math.min(apMax, Math.round((apCur + apRegen * t) * 10) / 10)
     }));
+    const forecastDays = [];
+    let storageOverflowDay = null, silverZeroDay = null;
+    for (let t = 1; t <= 5; t++) {
+      const sil = (Number(res.silver) || 0) + netS * t;
+      const rawG = stockGrain + netG * t;
+      if (silverZeroDay == null && sil < 0) silverZeroDay = t;
+      if (storageOverflowDay == null && storage > 0 && rawG > storage) storageOverflowDay = t;
+      forecastDays.push({
+        turn: t, day: (Number(g.day) || 0) + t,
+        silver: Math.round(sil * 10) / 10,
+        grain: Math.round(Math.max(0, storage > 0 ? Math.min(rawG, storage) : rawG) * 10) / 10,
+        grainRaw: Math.round(rawG * 10) / 10
+      });
+    }
+    const advice = [];
+    if (grainDays != null && grainDays < 7) advice.push(`🌾 Зерна хватит примерно на ${fmt1(grainDays)} х. — купите зерно или сократите расход (например, ополчение).`);
+    if (winterSoon && winterTip) advice.push(winterTip);
+    const stats = me.realm.stats || {}, targets = me.targets || {};
+    const happy = Number(stats.happiness), hTarget = Number(targets.happiness && targets.happiness.target);
+    if (Number.isFinite(happy) && Number.isFinite(hTarget)) {
+      if (happy < hTarget * 0.8) advice.push(`🏛 Настроение народа ${fmt1(happy)} ниже цели ${fmt1(hTarget)} — не повышайте подати, лучше снизить или подождать.`);
+      else if (happy > hTarget * 1.15 && netS < 0) advice.push("💰 Настроение выше цели — можно осторожно повысить подати для дохода.");
+    }
+    if (netS < 0 && silverZeroDay != null) advice.push(`💰 При текущем расходе серебро закончится через ${silverZeroDay} х. — урежьте траты или повысьте доход.`);
     return {
       nets, netSilver: netS, tax: Number(eco.tax) || 0, food: Number(eco.food) || 0, pop: Number(eco.pop) || 0, manpower: Number(eco.manpower) || 0,
       season: g.season || "", month: cal.month || "", year: cal.year || "", winter: cal.winter || "", forecast: cal.forecast || "", daysToForecast, monthIndex, winterSoon,
-      stockGrain, stockSilver: Number(res.silver) || 0, netGrain: netG, grainDays, series, storage, winterTip, projection, apCur, apRegen, apMax
+      stockGrain, stockSilver: Number(res.silver) || 0, netGrain: netG, grainDays, series, storage, winterTip, projection, apCur, apRegen, apMax,
+      forecastDays, storageOverflowDay, silverZeroDay, advice
     };
   }
 
@@ -2018,6 +2043,7 @@
     if (e.planSilver > 0) outlook.push(`💰 План «Совета» тратит ≈${fmt1(e.planSilver)} сер. — ${e.silverAfterPlan >= 0 ? `после плана останется ≈${fmt1(e.silverAfterPlan)} сер.` : `не хватает ≈${fmt1(-e.silverAfterPlan)} сер.`}`);
     else outlook.push(`💰 Серебро: ${fmt1(e.stockSilver)} (баланс ${e.netSilver >= 0 ? "+" : ""}${fmt1(e.netSilver)}/ход).`);
     if (outlook.length) parts.push(`<div class="rmb-outlook">${outlook.map(esc).join("<br>")}</div>`);
+    if (e.advice && e.advice.length) parts.push(`<div class="rmb-adv-note">💡 ${e.advice.map(esc).join("<br>💡 ")}</div>`);
     const ser = e.series || {};
     const days = ser.days || [];
     if (days.length >= 2) {
