@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Русь. Время Орды — мобильный монитор-бот
 // @namespace    local.rus-monitor
-// @version      1.2.0
+// @version      1.2.1
 // @description  Чужие походы из /api/state + расчёт натиска/обороны, оценка защитников и целей + опциональная автоторговля
 // @match        https://rus.peterson.website/web/*
 // @include      https://rus.peterson.website:2087/web/*
@@ -440,9 +440,9 @@
     <span class="rmb-badge mode">${esc(modeTxt)}</span>
   </div>
   <div class="rmb-stats">
-    <div class="rmb-kv"><span>⚔ Натиск</span><b>${hasLand ? esc(fmt1(p.atk)) : "—"}</b></div>
-    <div class="rmb-kv"><span>🛡 Оборона</span><b>${hasLand ? esc(fmt1(p.def)) : "—"}</b></div>
-    <div class="rmb-kv"><span>Отрядов</span><b>${esc(fmt1(p.totalCount))}</b></div>
+    <div class="rmb-kv"><b>${hasLand ? esc(fmt1(p.atk)) : "—"}</b><span>⚔ Натиск</span></div>
+    <div class="rmb-kv"><b>${hasLand ? esc(fmt1(p.def)) : "—"}</b><span>🛡 Оборона</span></div>
+    <div class="rmb-kv"><b>${esc(fmt1(p.totalCount))}</b><span>Отрядов</span></div>
   </div>
   <div class="rmb-target">${ownerBadge} <span class="rmb-badge">${esc(t.terrain)}</span>${fortBadge ? ` ${fortBadge}` : ""}</div>
   ${action}
@@ -536,7 +536,7 @@
 .rmb-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;background:#3c2414;color:#fdf6e3}
 .rmb-title{font-weight:700;font-size:14px;white-space:nowrap}
 .rmb-chip{font-size:11px;background:rgba(255,255,255,.16);border-radius:999px;padding:2px 8px;white-space:nowrap}
-.rmb-body{padding:10px 12px 8px;display:flex;flex-direction:column;gap:10px;max-height:68vh;overflow-y:auto;-webkit-overflow-scrolling:touch}
+.rmb-body{padding:10px 12px 8px;display:flex;flex-direction:column;gap:10px;max-height:74vh;overflow-y:auto;-webkit-overflow-scrolling:touch}
 .rmb-section-title{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:#8a7350;margin-bottom:4px}
 .rmb-tiny{font-weight:400;text-transform:none;letter-spacing:0;color:#a08a66;font-size:10.5px}
 .rmb-army{display:flex;gap:6px}
@@ -569,9 +569,9 @@
 .rmb-badge.warn{background:#f6e4c2;color:#7a5210}
 .rmb-badge.mode{background:#3c2414;color:#fdf6e3}
 .rmb-stats{display:flex;gap:6px;margin-top:6px}
-.rmb-kv{flex:1;background:#faf5e8;border-radius:8px;padding:4px 7px 3px}
-.rmb-kv span{display:block;font-size:10px;color:#8a7350;text-transform:uppercase;letter-spacing:.02em}
-.rmb-kv b{display:block;font-size:15px;line-height:1.2;color:#2b1d10}
+.rmb-kv{flex:1;background:#faf5e8;border-radius:8px;padding:5px 4px 4px;text-align:center}
+.rmb-kv span{display:block;font-size:10px;color:#6b5b45;text-transform:uppercase;letter-spacing:.02em}
+.rmb-kv b{display:block;font-size:16px;line-height:1.15;color:#2b1d10}
 .rmb-target{font-size:11.5px;color:#6b5b45;margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center}
 .rmb-defblock{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px}
 .rmb-def-line{font-size:11.5px;color:#4a4032;flex:1 1 180px}
