@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Русь. Время Орды — мобильный монитор-бот
 // @namespace    local.rus-monitor
-// @version      1.4.0
+// @version      1.4.1
 // @description  Монитор чужих походов + советник стратегии (войска, стройка, исследования, рынок) + полноэкранный интерфейс + расчёт натиска/обороны + опциональная автоторговля
 // @match        https://rus.peterson.website/web/*
 // @include      https://rus.peterson.website:2087/web/*
@@ -631,8 +631,9 @@
       const cost = me.costs && me.costs.techs && me.costs.techs[k];
       if (!cost) continue;
       const fx = t.fx || {};
+      const short = s => { s = String(s || "").trim(); return s.length > 88 ? s.slice(0, 88).replace(/\s+\S*$/, "") + "…" : s; };
       let value = 4;
-      let note = (t.desc || "").slice(0, 110);
+      let note = short(t.desc);
       if (fx.unlock) {
         const u = units[fx.unlock];
         if (u) {
@@ -643,7 +644,7 @@
       if (fx.unlock_b) {
         const b = buildings[fx.unlock_b];
         value += 10;
-        note = `открывает постройку «${b ? b.name : fx.unlock_b}»${b && b.desc ? " — " + String(b.desc).slice(0, 80) : ""}`;
+        note = short(`открывает постройку «${b ? b.name : fx.unlock_b}»${b && b.desc ? " — " + b.desc : ""}`);
       }
       if (t.desc) {
         if (/[+%]/.test(t.desc)) value += 7;
@@ -675,13 +676,14 @@
         const price = Number(p.buy) || 0;
         const left = rem[r] ? Number(rem[r].buy) : null;
         const nm = (fullName[r] || r).toLowerCase();
+        const lab = RES_LABEL[r] || r;
         if (left != null && left <= 0) {
-          tips.push({ tone: r === "grain" ? "red" : "amber", title: `${r === "grain" ? "🌾" : "📦"} ${fullName[r] || r}: закупка на этот ход уже недоступна`, text: `Расход ${nm} ${fmt1(n)}/ход при запасе ${fmt1(stock)}. Лимит закупки на этот ход исчерпан (осталось 0) — в начале следующего хода купите ${fmt1(need)} ${RES_LABEL[r] || r} (≈ ${fmt1(need * price)} сер. по ${fmt2(price)} сер./шт.).` });
+          tips.push({ tone: r === "grain" ? "red" : "amber", title: `${r === "grain" ? "🌾" : "📦"} ${fullName[r] || r}: закупка на этот ход уже недоступна`, text: `Баланс: ${fmt1(n)} ${lab}/ход при запасе ${fmt1(stock)}. Лимит закупки на этот ход исчерпан (осталось 0) — в начале следующего хода купите ${fmt1(need)} ${lab} (≈ ${fmt1(need * price)} сер. по ${fmt2(price)} сер./шт.).` });
         } else if (left != null) {
           const qty = Math.min(need, left);
-          tips.push({ tone: r === "grain" ? "amber" : "amber", title: `${r === "grain" ? "🌾" : "📦"} Купить ${nm}: ${fmt1(qty)} шт.`, text: `Расход ${nm} ${fmt1(n)}/ход, запас ${fmt1(stock)}. Закупка ${fmt1(qty)} шт. по ${fmt2(price)} сер. ≈ ${fmt1(qty * price)} сер. (лимит на ход: ${fmt1(left)}).` });
+          tips.push({ tone: "amber", title: `${r === "grain" ? "🌾" : "📦"} Купить ${nm}: ${fmt1(qty)} шт.`, text: `Баланс: ${fmt1(n)} ${lab}/ход при запасе ${fmt1(stock)}. Закупка ${fmt1(qty)} шт. по ${fmt2(price)} сер. ≈ ${fmt1(qty * price)} сер. (лимит на ход: ${fmt1(left)}).` });
         } else {
-          tips.push({ tone: "amber", title: `${r === "grain" ? "🌾" : "📦"} Купить ${nm}: ${fmt1(need)} шт.`, text: `Расход ${nm} ${fmt1(n)}/ход, запас ${fmt1(stock)}. Нужно ≈ ${fmt1(need)} шт. по ${fmt2(price)} сер. ≈ ${fmt1(need * price)} сер.` });
+          tips.push({ tone: "amber", title: `${r === "grain" ? "🌾" : "📦"} Купить ${nm}: ${fmt1(need)} шт.`, text: `Баланс: ${fmt1(n)} ${lab}/ход при запасе ${fmt1(stock)}. Нужно ≈ ${fmt1(need)} шт. по ${fmt2(price)} сер. ≈ ${fmt1(need * price)} сер.` });
         }
       }
     }
@@ -806,6 +808,7 @@
     }
     let altEquip = null;
     if (apLeft >= 1) altEquip = eqs.find(e => (!eqPick || e.key !== eqPick.key) && canAffordCost(e.cost, budget, 1)) || null;
+    const equipmentNote = eqs.length ? "" : "Улучшения снаряжения пока недоступны: сначала постройте нужную мастерскую — Лучную, Доспешную или Шорную.";
     const mkt = marketAdvice(data, g);
 
     const warnings = [];
@@ -835,7 +838,7 @@
     ];
 
     return {
-      headline, tone, date: g.date || "", season: g.season || "", wars, resChips, plan, totalAtkGain, totalDefGain, altEquip, warnings, picks, avail, comp, needDefense,
+      headline, tone, date: g.date || "", season: g.season || "", wars, resChips, plan, totalAtkGain, totalDefGain, altEquip, equipmentNote, warnings, picks, avail, comp, needDefense,
       buildings: { pick: bldPick, list: blds.filter(x => x.affordable).slice(0, 3) },
       techs: { pick: techPick, list: techsAdv.filter(x => x.affordable).slice(0, 2) },
       market: mkt
@@ -880,6 +883,7 @@
       if (e.bDef) eff.push(`+${fmt1(e.bDef)}% к обороне ${fmt1(e.cnt)} отр. (≈ +${fmt1(e.gainDef)})`);
       parts.push(`<div class="rmb-adv-note">💡 Ещё выгодно: <b>${esc(e.name)} → ур. ${e.nextLevel}</b> — ${esc(eff.join(", "))}. Цена: ${esc(fmtCost(e.cost))} · 1 ОД.</div>`);
     }
+    if (m.equipmentNote) parts.push(`<div class="rmb-adv-note">🛠 ${esc(m.equipmentNote)}</div>`);
     for (const w of m.warnings) parts.push(`<div class="rmb-adv-warn">⚠ ${esc(w)}</div>`);
     if (m.market && m.market.tips.length) {
       parts.push('<div class="rmb-section-title" style="margin-top:8px">🛒 Торговля и закупки</div>');
