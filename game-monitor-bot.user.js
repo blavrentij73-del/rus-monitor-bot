@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Русь. Время Орды — мобильный монитор-бот
 // @namespace    local.rus-monitor
-// @version      1.6.0
-// @description  Монитор и советник стратега: прогноз боя по летописи, планировщик походов, выполнение плана с подтверждением, умные закупки, уведомления, риск-детектор, графики, настройки и PWA
+// @version      1.7.0
+// @description  Монитор и советник стратега: прогноз боя по летописи, планировщик выгодных и лёгких целей (мятежники и враги, с учётом острогов, мостов, трактов, разорения и населения), выполнение плана с подтверждением, умные закупки, уведомления, риск-детектор, графики, настройки и PWA
 // @match        https://rus.peterson.website/web/*
 // @include      https://rus.peterson.website:2087/web/*
 // @downloadURL  https://raw.githubusercontent.com/blavrentij73-del/rus-monitor-bot/main/game-monitor-bot.user.js
@@ -472,12 +472,27 @@
     const realm = ownerId && !self ? (g.world.realms || []).find(r => r.id === ownerId) || null : null;
     const terrainKey = stp.terrain || "";
     const terrain = data && data.rules && data.rules.terrain && data.rules.terrain[terrainKey] || terrainKey || "—";
+    const specialName = (data && data.rules && data.rules.special && data.rules.special[stp.res]) || "";
     return {
       id: c.target,
       name: prov.name || stp.name || c.target,
       terrain,
       fort: Number(prov.fort || 0),
       gar: Number(prov.gar || 0),
+      pop: Number(prov.pop || 0),
+      dev: Number(prov.dev || 0),
+      bridge: Number(prov.bridge || 0),
+      shipyard: Number(prov.shipyard || 0),
+      trakt: Number(prov.trakt || 0),
+      port: Number(prov.port || 0),
+      special: specialName,
+      resKey: stp.res || "",
+      land: stp.land || "",
+      coastal: !!stp.coastal,
+      rivers: stp.rivers || [],
+      riverCrossings: stp.river_crossings || [],
+      areaFactor: Number(stp.area_factor) || 1,
+      capital: !!(realm && realm.capital === c.target),
       reb,
       self,
       ownerId,
@@ -485,6 +500,18 @@
       rel: self ? "self" : (realm && realm.rel || ""),
       realm: realm || null
     };
+  }
+
+  function provinceFeatures(t) {
+    const parts = [];
+    if (t.pop) parts.push(`население ${fmt1(t.pop)} тыс.`);
+    if (t.dev) parts.push(`разорение ${fmt1(t.dev)}%`);
+    if (t.bridge) parts.push(`мост ${t.bridge}`);
+    if (t.shipyard) parts.push(`верфь ${t.shipyard}`);
+    if (t.trakt) parts.push(`тракт ${t.trakt}`);
+    if (t.special) parts.push(`ресурс: ${t.special}`);
+    if (t.capital) parts.push("столица");
+    return parts;
   }
 
   function defenderEstimate(data, g, t) {
@@ -547,7 +574,8 @@
     const rate = fortPerLevel(data);
     const fortTxt = t.fort ? `острог ${t.fort} (+${Math.round(t.fort * rate * 100)}% к обороне)` : "острог 0";
     const ownerTxt = t.reb ? "мятежники" : (t.self ? "НАША ОБЛАСТЬ" : `держава ${t.ownerName}${relLabel(t.rel) ? ` [${relLabel(t.rel)}]` : ""}`);
-    lines.push(`  Цель: ${t.name} · ${ownerTxt} · ${t.terrain} · ${fortTxt}`);
+    const featTxt = provinceFeatures(t).join(" · ");
+    lines.push(`  Цель: ${t.name} · ${ownerTxt} · ${t.terrain} · ${fortTxt}${featTxt ? ` · ${featTxt}` : ""}`);
     const d = defenderEstimate(data, g, t);
     if (isAttack) {
       lines.push("  " + d.line);
@@ -1083,6 +1111,10 @@
       attPower *= 0.90;
       penaltyNote = " · высадка десанта ×0.90";
     }
+    if (!c.use_water && Array.isArray(t.rivers) && t.rivers.length && !t.bridge) {
+      attPower *= 0.82;
+      penaltyNote += " · переправа через реку без моста ×0.82";
+    }
     const rate = fortPerLevel(data);
     const fm = 1 + t.fort * rate;
     let defPower = null, defNote = "", defSample = 0;
@@ -1111,7 +1143,7 @@
 
   function plannerModel(data, g, insights) {
     const me = g.me;
-    if (!me || !me.realm || !insights) return { targets: [] };
+    if (!me || !me.realm || !insights) return { targets: [], warAdvice: [], accuracy: st.accuracy || null };
     const rules = data.rules && data.rules.units || {};
     const comp = landComposition(me, data);
     const r = me.army_rating || {};
@@ -1120,6 +1152,9 @@
     const currentDef = Number(r.defense) > 0 ? Number(r.defense) : comp.def * ourDefMult;
     const provinces = g.world.prov || {};
     const myId = me.realm.id;
+    const realms = g.world.realms || [];
+    const realmMap = {};
+    for (const x of realms) if (x) realmMap[x.id] = x;
     const staticMap = {};
     for (const sp of (data.map && data.map.provinces) || []) staticMap[sp.id] = sp;
     const owned = Object.keys(provinces).filter(id => provinces[id] && provinces[id].o === myId && !provinces[id].reb);
@@ -1133,21 +1168,52 @@
       const nb = [].concat(sp.neighbors || [], sp.water_neighbors || []);
       for (const n of nb) { if (dist[n] == null) { dist[n] = dist[cur] + 1; queue.push(n); } }
     }
+    const landDist = {};
+    const landQueue = [];
+    for (const id of owned) { landDist[id] = 0; landQueue.push(id); }
+    while (landQueue.length) {
+      const cur = landQueue.shift();
+      const sp = staticMap[cur];
+      if (!sp) continue;
+      for (const n of (sp.neighbors || [])) { if (landDist[n] == null) { landDist[n] = landDist[cur] + 1; landQueue.push(n); } }
+    }
     const rate = fortPerLevel(data);
+    const basePool = Object.entries(me.realm.army || {}).filter(([k, n]) => Number(n) > 0 && rules[k] && rules[k].domain === "land" && rules[k].kind !== "transport" && k !== "field_medic" && k !== "field_scout")
+      .map(([k, n]) => ({ k, n: Number(n), u: rules[k], eff: (Number(rules[k].atk) || 0) / Math.max(0.1, Number(rules[k].def) || 1) }))
+      .sort((a, b) => b.eff - a.eff || (Number(b.u.atk) || 0) - (Number(a.u.atk) || 0));
     const targets = [];
     for (const [id, pv] of Object.entries(provinces)) {
-      if (!pv || !pv.reb || !(Number(pv.gar) > 0)) continue;
+      if (!pv) continue;
       const sp = staticMap[id];
       if (!sp) continue;
+      const ownerRealm = pv.o ? realmMap[pv.o] : null;
+      const isReb = !!pv.reb && Number(pv.gar) > 0;
+      const isEnemy = !isReb && !!pv.o && pv.o !== myId && !!ownerRealm && ownerRealm.rel === "war";
+      if (!isReb && !isEnemy) continue;
       const fort = Number(pv.fort || 0);
       const fm = 1 + fort * rate;
       const gar = Number(pv.gar) || 0;
-      const mil = Math.round(gar * insights.militiaRatio);
-      const defEst = (gar + mil) * 2 * fm * insights.avgRebelDef;
-      const need = defEst * 1.25;
-      const pool = Object.entries(me.realm.army || {}).filter(([k, n]) => Number(n) > 0 && rules[k] && rules[k].domain === "land" && rules[k].kind !== "transport" && k !== "field_medic" && k !== "field_scout")
-        .map(([k, n]) => ({ k, n: Number(n), u: rules[k], eff: (Number(rules[k].atk) || 0) / Math.max(0.1, Number(rules[k].def) || 1) }));
-      pool.sort((a, b) => b.eff - a.eff || (Number(b.u.atk) || 0) - (Number(a.u.atk) || 0));
+      let mil = 0, defEst = 0, defSource = "";
+      if (isReb) {
+        mil = Math.round(gar * insights.militiaRatio);
+        defEst = (gar + mil) * 2 * fm * insights.avgRebelDef;
+        defSource = `гарнизон ${fmt1(gar)} + местное ополчение ≈${fmt1(mil)}${fort ? ` · острог ×${fmt2(fm)}` : ""}`;
+      } else {
+        const arr = insights.defPowByRealm && insights.defPowByRealm[pv.o] || [];
+        const avgDef = arr.length ? avgNum(arr) : null;
+        if (!(avgDef > 0)) continue;
+        defEst = avgDef * fm;
+        defSource = `средняя защита державы ${ownerRealm.name} по летописи (боёв: ${arr.length})${fort ? ` · острог ×${fmt2(fm)}` : ""}; гарнизон провинции неизвестен`;
+      }
+      if (!(defEst > 0)) continue;
+      const riverRisk = !!(Array.isArray(sp.rivers) && sp.rivers.length && !Number(pv.bridge || 0));
+      const waterOnly = dist[id] != null && landDist[id] == null;
+      const penalty = (riverRisk ? 0.82 : 1) * (waterOnly ? 0.90 : 1);
+      const penaltyNotes = [];
+      if (riverRisk) penaltyNotes.push("переправа через реку без моста ×0.82");
+      if (waterOnly) penaltyNotes.push("высадка десанта ×0.90");
+      const need = (defEst * 1.25) / penalty;
+      const pool = basePool.map(x => ({ k: x.k, n: x.n, u: x.u, eff: x.eff }));
       let atkBase = 0, remainDefBase = comp.def;
       const chosen = {};
       for (const c of pool) {
@@ -1160,25 +1226,61 @@
           chosen[c.k] = (chosen[c.k] || 0) + 1;
         }
       }
-      const estAtk = atkBase * ourAtkMult;
+      const estAtk = atkBase * ourAtkMult * penalty;
       if (!(estAtk >= defEst * 0.9)) continue;
       const chosenList = Object.entries(chosen).map(([k, n]) => ({ k, n, name: rules[k] && rules[k].name || k }));
-      const riverRisk = !!(sp.rivers && sp.rivers.length && !Number(pv.bridge || 0));
-      targets.push({ id, name: pv.name || sp.name || id, terrain: data.rules.terrain && data.rules.terrain[sp.terrain] || sp.terrain || "—", gar, mil, fort, defEst, chosen, chosenList, atkBase, estAtk, ratio: estAtk / defEst, homeDefPct: currentDef > 0 ? (remainDefBase * ourDefMult / currentDef) : 0, hops: dist[id] != null ? dist[id] : null, riverRisk });
+      const ratio = estAtk / defEst;
+      const pop = Number(pv.pop) || 0;
+      const dev = Number(pv.dev) || 0;
+      const trakt = Number(pv.trakt) || 0;
+      const shipyard = Number(pv.shipyard) || 0;
+      const bridge = Number(pv.bridge) || 0;
+      const port = Number(pv.port) || 0;
+      const special = (data.rules.special && data.rules.special[sp.res]) || "";
+      const valueParts = [];
+      let value = pop;
+      if (pop > 0) valueParts.push(`население ${fmt1(pop)} тыс.`);
+      if (trakt > 0) { value += trakt * 4; valueParts.push(`тракт ${trakt}`); }
+      if (shipyard > 0) { value += shipyard * 3; valueParts.push(`верфь ${shipyard}`); }
+      if (bridge > 0) { value += bridge * 2; valueParts.push(`мост ${bridge}`); }
+      if (port > 0) { value += port * 2; valueParts.push(`порт ${port}`); }
+      if (special) { value += 4; valueParts.push(`ресурс: ${special}`); }
+      if (fort > 0) { value += fort * 2; valueParts.push(`острог ${fort}`); }
+      if (ownerRealm && ownerRealm.capital === id) { value += 10; valueParts.push("столица"); }
+      if (dev > 0) { value *= Math.max(0.2, 1 - dev / 100); valueParts.push(`разорение ${fmt1(dev)}%`); }
+      value = Math.round(value * 10) / 10;
+      const hops = dist[id] != null ? dist[id] : null;
+      const ease = Math.max(0.3, Math.min(2, ratio));
+      const near = 1 / (1 + (hops == null ? 6 : hops) * 0.2);
+      const score = value * (0.5 + ease) * near;
+      const valueLabel = value >= 20 ? "очень выгодно" : value >= 12 ? "выгодно" : value >= 6 ? "средне" : "мало ценности";
+      const difficulty = ratio >= 1.5 ? "легко" : ratio >= 1 ? "по силам" : "рискованно";
+      targets.push({
+        kind: isReb ? "reb" : "war", ownerId: pv.o || null, ownerName: isReb ? "мятежники" : (ownerRealm ? ownerRealm.name : pv.o),
+        id, name: pv.name || sp.name || id,
+        terrain: data.rules.terrain && data.rules.terrain[sp.terrain] || sp.terrain || "—",
+        gar, mil, fort, pop, dev, bridge, shipyard, trakt, port, special, capital: !!(ownerRealm && ownerRealm.capital === id),
+        defEst, defSource, chosen, chosenList, atkBase, estAtk, ratio, penalty, penaltyNotes,
+        homeDefPct: currentDef > 0 ? (remainDefBase * ourDefMult / currentDef) : 0,
+        hops, riverRisk, waterOnly, value, valueLabel, valueParts, score, difficulty,
+        land: sp.land || "", resKey: sp.res || "", areaFactor: Number(sp.area_factor) || 1
+      });
     }
-    targets.sort((a, b) => (a.defEst + (a.hops == null ? 25 : a.hops) * 12) - (b.defEst + (b.hops == null ? 25 : b.hops) * 12));
+    targets.sort((a, b) => b.score - a.score);
+    const top = targets.slice(0, 6);
     const ourAttack = Number(r.attack) || comp.atk * ourAtkMult;
     const warAdvice = [];
-    for (const realm of (g.world.realms || [])) {
+    for (const realm of realms) {
       if (!realm || realm.rel !== "war") continue;
       const arr = insights.defPowByRealm && insights.defPowByRealm[realm.id] || [];
       const avgDef = arr.length ? avgNum(arr) : null;
       if (avgDef && avgDef > 0) {
         const ratio = ourAttack / avgDef;
-        warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef, battles: arr.length, ratio, pAtt: (ratio * ratio) / (ratio * ratio + 1) });
-      } else warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef: null, battles: 0, ratio: null, pAtt: null });
+        const best = top.find(t => t.ownerId === realm.id) || null;
+        warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef, battles: arr.length, ratio, pAtt: (ratio * ratio) / (ratio * ratio + 1), best });
+      } else warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef: null, battles: 0, ratio: null, pAtt: null, best: null });
     }
-    return { targets: targets.slice(0, 3), ourAtkMult, ourDefMult, warAdvice, ourAttack, accuracy: st.accuracy || null };
+    return { targets: top, totalCandidates: targets.length, ourAtkMult, ourDefMult, warAdvice, ourAttack, accuracy: st.accuracy || null };
   }
 
   function reconModel(data, g) {
@@ -1631,26 +1733,49 @@
   function renderPlannerHtml(planner) {
     if (!planner) return "";
     const parts = [];
-    parts.push('<div class="rmb-section-title">🎯 Планировщик походов <span class="rmb-tiny">куда выгодно идти по мятежникам</span></div>');
-    if (!planner.targets || !planner.targets.length) {
-      parts.push('<div class="rmb-empty">Подходящих целей по мятежникам сейчас нет.</div>');
-      return parts.join("");
-    }
-    for (const t of planner.targets) {
-      const force = (t.chosenList || []).map(x => `${esc(x.name)} ×${x.n}`).join(" · ");
-      parts.push(`<div class="rmb-unit-card">
-        <div class="rmb-unit-head"><span class="rmb-unit-name">${esc(t.name)}</span><span class="rmb-badge reb">мятежники</span><span class="rmb-unit-avail ok">${t.hops != null ? (t.hops === 0 ? "своя земля" : `~${t.hops} перех.`) : "далеко"}</span></div>
-        <div class="rmb-unit-stats">${esc(t.terrain)} · гарнизон ${esc(fmt1(t.gar))} + ополчение ≈${esc(fmt1(t.mil))}${t.fort ? ` · острог ${t.fort}` : ""} → защита ≈ <b>${esc(fmt1(t.defEst))}</b></div>
-        <div class="rmb-unit-stats">Отряд: <b>${force || "—"}</b></div>
-        <div class="rmb-unit-stats">Натиск ≈ <b>${esc(fmt1(t.estAtk))}</b> против защиты ≈ ${esc(fmt1(t.defEst))} → перевес ×${esc(fmt2(t.ratio))}${t.riverRisk ? ' · <span class="rmb-muted">⚠ река без моста: возможен штраф ×0.82</span>' : ""}</div>
-        <div class="rmb-unit-why">Дома останется обороны ≈${Math.round(t.homeDefPct * 100)}%. Бот походы не отправляет — выберите эти отряды в игре.</div>
-      </div>`);
+    parts.push('<div class="rmb-section-title">🎯 Планировщик походов <span class="rmb-tiny">выгодные и лёгкие цели: мятежники и враги · по видимым данным провинций</span></div>');
+    const list = planner.targets || [];
+    if (!list.length) {
+      parts.push('<div class="rmb-empty">Подходящих целей сейчас нет: не хватает рати, цель слишком укреплена или по врагу нет данных летописи.</div>');
+    } else {
+      const easy = list.slice().sort((a, b) => b.ratio - a.ratio).slice(0, 3);
+      const rich = list.slice().sort((a, b) => b.value - a.value).slice(0, 3);
+      parts.push(`<div class="rmb-adv-note">Легче всего: ${easy.map(x => `<b>${esc(x.name)}</b> (перевес ×${esc(fmt2(x.ratio))})`).join(" · ")}.<br>Выгоднее всего: ${rich.map(x => `<b>${esc(x.name)}</b> (${esc(x.valueLabel)}, ${esc(fmt1(x.value))})`).join(" · ")}.</div>`);
+      for (const t of list) {
+        const force = (t.chosenList || []).map(x => `${esc(x.name)} ×${x.n}`).join(" · ");
+        const isWar = t.kind === "war";
+        const kindBadge = isWar ? `<span class="rmb-badge war">война · ${esc(t.ownerName)}</span>` : '<span class="rmb-badge reb">мятежники</span>';
+        const diffCls = t.difficulty === "легко" ? "def" : (t.difficulty === "рискованно" ? "warn" : "uni");
+        const diffBadge = `<span class="rmb-badge ${diffCls}">${esc(t.difficulty)} ×${esc(fmt2(t.ratio))}</span>`;
+        const feats = [];
+        if (t.pop) feats.push(`население ${fmt1(t.pop)} тыс.`);
+        if (t.dev) feats.push(`разорение ${fmt1(t.dev)}%`);
+        if (t.fort) feats.push(`острог ${t.fort}`);
+        if (t.bridge) feats.push(`мост ${t.bridge}`);
+        if (t.shipyard) feats.push(`верфь ${t.shipyard}`);
+        if (t.trakt) feats.push(`тракт ${t.trakt}`);
+        if (t.special) feats.push(`ресурс: ${t.special}`);
+        if (t.capital) feats.push("столица");
+        if (t.riverRisk) feats.push("река без моста ×0.82");
+        if (t.waterOnly) feats.push("только по воде ×0.90");
+        const penTxt = t.penaltyNotes && t.penaltyNotes.length ? ` · <span class="rmb-muted">⚠ ${esc(t.penaltyNotes.join("; "))}</span>` : "";
+        parts.push(`<div class="rmb-unit-card">
+          <div class="rmb-unit-head"><span class="rmb-unit-name">${esc(t.name)}</span>${kindBadge}${diffBadge}<span class="rmb-unit-avail ok">${t.hops != null ? (t.hops === 0 ? "своя земля" : `~${t.hops} перех.`) : "далеко"}</span></div>
+          <div class="rmb-unit-stats">${esc(t.terrain)}${feats.length ? " · " + esc(feats.join(" · ")) : ""}</div>
+          <div class="rmb-unit-stats">Защита ≈ <b>${esc(fmt1(t.defEst))}</b>: ${esc(t.defSource)}</div>
+          <div class="rmb-unit-stats">Ценность: <b>${esc(t.valueLabel)}</b> (${esc(fmt1(t.value))}) · ${esc((t.valueParts || []).join(", ") || "—")}</div>
+          <div class="rmb-unit-stats">Отряд: <b>${force || "—"}</b></div>
+          <div class="rmb-unit-stats">Натиск ≈ <b>${esc(fmt1(t.estAtk))}</b> против защиты ≈ ${esc(fmt1(t.defEst))} → перевес ×${esc(fmt2(t.ratio))}${penTxt}</div>
+          <div class="rmb-unit-why">Дома останется обороны ≈${Math.round(t.homeDefPct * 100)}%.${isWar ? " Оценка по средней защите врага в летописи — в самой провинции гарнизон может отличаться." : ""} Бот походы не отправляет — выберите эти отряды в игре.</div>
+        </div>`);
+      }
     }
     if (planner.warAdvice && planner.warAdvice.length) {
       parts.push('<div class="rmb-section-title" style="margin-top:6px">⚔ Войны: оценка по летописи</div>');
       for (const w of planner.warAdvice) {
+        const bestTxt = w.best ? ` Лучшая из видимых целей: ${w.best.name} (${w.best.valueLabel}, перевес ×${fmt2(w.best.ratio)}, ${w.best.difficulty}).` : "";
         const line = w.avgDef != null
-          ? `${w.name}: наша рать ≈${fmt1(planner.ourAttack)} против средней защиты ≈${fmt1(w.avgDef)} (боёв: ${w.battles}) → ${w.ratio >= 1 ? "перевес наш ×" + fmt2(w.ratio) + ", победа атаки ~" + Math.round(w.pAtt * 100) + "%" : "перевес врага ×" + fmt2(1 / w.ratio)}. Оценка по прошлым боям, конкретная область может отличаться; для перехвата их похода ориентир — их средняя защита в атаке (см. карточку похода).`
+          ? `${w.name}: наша рать ≈${fmt1(planner.ourAttack)} против средней защиты ≈${fmt1(w.avgDef)} (боёв: ${w.battles}) → ${w.ratio >= 1 ? "перевес наш ×" + fmt2(w.ratio) + ", победа атаки ~" + Math.round(w.pAtt * 100) + "%" : "перевес врага ×" + fmt2(1 / w.ratio)}.${bestTxt} Оценка по прошлым боям, конкретная область может отличаться; для перехвата их похода ориентир — их средняя защита в атаке (см. карточку похода).`
           : `${w.name}: рать ≈${fmt1(w.army)} сотен, боёв в летописи пока нет — прогноз по этой державе недоступен.`;
         parts.push(`<div class="rmb-unit-why">${esc(line)}</div>`);
       }
@@ -1747,6 +1872,14 @@
 
     const ownerBadge = t.reb ? '<span class="rmb-badge reb">мятежники</span>' : (t.self ? '<span class="rmb-badge ours">наша область</span>' : `<span class="rmb-badge${t.rel === "alliance" ? " ally" : t.rel === "war" ? " war" : ""}">${esc(t.ownerName)}${relLabel(t.rel) ? ` · ${esc(relLabel(t.rel))}` : ""}</span>`);
     const fortBadge = t.fort ? `<span class="rmb-badge warn">🏯 острог ${t.fort} · +${Math.round(t.fort * rate * 100)}% к обороне</span>` : "";
+    const featBadges = [];
+    if (t.pop) featBadges.push(`<span class="rmb-badge">👥 ${esc(fmt1(t.pop))} тыс.</span>`);
+    if (t.dev) featBadges.push(`<span class="rmb-badge warn">🔥 разорение ${esc(fmt1(t.dev))}%</span>`);
+    if (t.bridge) featBadges.push(`<span class="rmb-badge">🌉 мост ${t.bridge}</span>`);
+    if (t.shipyard) featBadges.push(`<span class="rmb-badge">⚓ верфь ${t.shipyard}</span>`);
+    if (t.trakt) featBadges.push(`<span class="rmb-badge">🛣 тракт ${t.trakt}</span>`);
+    if (t.special) featBadges.push(`<span class="rmb-badge">${esc(t.special)}</span>`);
+    if (t.capital) featBadges.push('<span class="rmb-badge warn">столица</span>');
 
     const d = defenderEstimate(data, g, t);
     const forecast = isAttack ? forecastForAttack(data, g, c, p, t, insights) : null;
@@ -1774,7 +1907,8 @@
     if (realm && realm.fleet != null) rline.push(`флот ${fmt1(realm.fleet)}`);
     if (realm && realm.transport != null) rline.push(`обоз ${fmt1(realm.transport)}`);
     det.push(rline.join(" · "));
-    det.push(`Цель: ${t.name} · ${t.reb ? "мятежники" : (t.self ? "наша область" : `держава ${t.ownerName}${relLabel(t.rel) ? ` [${relLabel(t.rel)}]` : ""}`)} · ${t.terrain} · ${t.fort ? `острог ${t.fort} (+${Math.round(t.fort * rate * 100)}% к обороне)` : "острог 0"}`);
+    const featDet = provinceFeatures(t).join(" · ");
+    det.push(`Цель: ${t.name} · ${t.reb ? "мятежники" : (t.self ? "наша область" : `держава ${t.ownerName}${relLabel(t.rel) ? ` [${relLabel(t.rel)}]` : ""}`)} · ${t.terrain} · ${t.fort ? `острог ${t.fort} (+${Math.round(t.fort * rate * 100)}% к обороне)` : "острог 0"}${featDet ? ` · ${featDet}` : ""}`);
     det.push(d.line);
     if (isAttack && d.def != null && d.def > 0 && p.landCount > 0) det.push(`Оценка боя (база, без бонусов и местного ополчения): натиск ${fmt1(p.atk)} против обороны ${fmt1(d.def)}`);
     if (forecast) {
@@ -1810,7 +1944,7 @@
     <div class="rmb-kv"><b>${hasLand ? esc(fmt1(p.def)) : "—"}</b><span>🛡 Оборона</span></div>
     <div class="rmb-kv"><b>${esc(fmt1(p.totalCount))}</b><span>Отрядов</span></div>
   </div>
-  <div class="rmb-target">${ownerBadge} <span class="rmb-badge">${esc(t.terrain)}</span>${fortBadge ? ` ${fortBadge}` : ""}</div>
+  <div class="rmb-target">${ownerBadge} <span class="rmb-badge">${esc(t.terrain)}</span>${fortBadge ? ` ${fortBadge}` : ""}${featBadges.length ? " " + featBadges.join(" ") : ""}</div>
   ${action}
   <details>
     <summary>Подробнее</summary>
