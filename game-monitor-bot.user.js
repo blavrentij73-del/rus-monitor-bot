@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Русь. Время Орды — мобильный монитор-бот
 // @namespace    local.rus-monitor
-// @version      1.3.0
-// @description  Монитор чужих походов + советник стратегии (кого нанять, что улучшить) + расчёт натиска/обороны + опциональная автоторговля
+// @version      1.4.0
+// @description  Монитор чужих походов + советник стратегии (войска, стройка, исследования, рынок) + полноэкранный интерфейс + расчёт натиска/обороны + опциональная автоторговля
 // @match        https://rus.peterson.website/web/*
 // @include      https://rus.peterson.website:2087/web/*
 // @downloadURL  https://raw.githubusercontent.com/blavrentij73-del/rus-monitor-bot/main/game-monitor-bot.user.js
@@ -453,6 +453,20 @@
     return c;
   }
 
+  function siteProblem(p, b, bd, w, rules) {
+    if (!p || !w) return true;
+    if (bd.req_province && (Array.isArray(bd.req_province) ? !bd.req_province.includes(p.id) : p.id !== bd.req_province)) return true;
+    if (bd.req_terrain && bd.req_terrain !== p.terrain) return true;
+    if (bd.req_res && bd.req_res !== p.res) return true;
+    if (bd.req_river && !(p.rivers && p.rivers.length)) return true;
+    if (b === "deep_fishery" && p.fishing_water !== "sea") return true;
+    if (bd.req_sea && !((rules.coastal_ports || []).includes(p.id))) return true;
+    if (bd.req_water && !((rules.water_ports || []).includes(p.id)) && !((w.b || {})[b])) return true;
+    if (bd.req_fishing && !p.fishing_water && !((w.b || {})[b])) return true;
+    if (p.terrain === "hard_mountains" && (b === "mine" || b === "quarry") && !((w.b || {})[b])) return true;
+    return false;
+  }
+
   function equipmentAdvice(data, g, needDefense) {
     const me = g.me;
     const res = me.realm && me.realm.res || {};
@@ -466,6 +480,10 @@
       if (!entry || entry.unlocked === false) continue;
       const cost = entry.cost;
       if (!cost || !Object.keys(cost).length) continue;
+      const lvl = Number(entry.level) || 0;
+      const nextLvl = lvl + 1;
+      const minShop = Math.max(nextLvl, Number(b.min_workshop) || 1);
+      if ((Number(entry.workshop) || 0) < minShop) continue;
       let sumAtk = 0, sumDef = 0, cnt = 0;
       for (const [uk, n] of Object.entries(army)) {
         const num = Number(n) || 0;
@@ -489,6 +507,185 @@
     }
     list.sort((a, b) => b.eff - a.eff);
     return list;
+  }
+
+  function buildingAdvice(data, g, needDefense) {
+    const me = g.me;
+    const res = me.realm.res || {};
+    const rules = data.rules.buildings || {};
+    const eqRules = data.rules.equipment || {};
+    const costs = me.costs && me.costs.build || {};
+    const bt = me.btotals || {};
+    const techs = me.realm.techs || [];
+    const eq = me.equipment || {};
+    const myId = me.realm.id;
+    const provinces = g.world.prov || {};
+    const perProv = me.per_prov || {};
+    const staticMap = {};
+    for (const sp of (data.map && data.map.provinces) || []) staticMap[sp.id] = sp;
+    const owned = Object.keys(costs).filter(id => provinces[id] && provinces[id].o === myId && !provinces[id].reb);
+    const grainNet = Number(me.eco && me.eco.net && me.eco.net.grain) || 0;
+    const winter = Number(g.calendar && g.calendar.grain_crop_pct) === 0;
+    const resMap = { fishery: "grain", fields: "grain", mill: "grain", market: "silver", posad: "silver" };
+    const keys = ["fishery", "fields", "mill", "granary", "granary_vault", "smithy", "trakt", "market", "posad", "church", "school", "armory", "bowyer", "saddler", "winter_barn", "stable_district", "military_hall", "command_center", "fort"];
+    const out = [];
+    for (const b of keys) {
+      const bd = rules[b];
+      if (!bd) continue;
+      const tot = Number(bt[b]) || 0;
+      if (bd.realm_max && tot >= bd.realm_max) continue;
+      if (bd.realm_unique && tot > 0) continue;
+      if (bd.req_tech && !techs.includes(bd.req_tech)) continue;
+      const prod = bd.prod || {};
+      const grainProd = Number(prod.grain) || 0;
+      let value = 0, note = "";
+      if (grainNet < 0) {
+        if (grainProd > 0) {
+          if (b === "fishery") { value = grainProd * (winter ? 1.6 : 1) * 8; note = winter ? "ловит рыбу и зимой — закрывает нехватку зерна" : "даёт зерно"; }
+          else if (b === "fields") { value = grainProd * (winter ? 0.12 : 1) * 8; note = winter ? "даёт зерно, но зимой урожая нет — пригодится к сезону" : "даёт зерно"; }
+          else { value = grainProd * 8; note = "даёт зерно"; }
+        } else if (b === "mill") { value = 25; note = "+12% к зерну области"; }
+        else if (b === "granary" || b === "granary_vault") { value = 7; note = "больше запаса зерна"; }
+      } else {
+        if (grainProd > 0) { value = grainProd * 4; note = "даёт зерно"; }
+        else if (b === "mill") { value = 10; note = "+12% к зерну области"; }
+        else if (b === "granary" || b === "granary_vault") { value = 3; note = "запас зерна"; }
+      }
+      if (b === "smithy") { value += 34; note = "+2% к силе войска за уровень, дёшево"; }
+      if (b === "trakt") { value += 22; note = "+1 к лимиту и +0,5 к приросту ОД"; }
+      if (b === "market" || b === "posad") { value += (Number(prod.silver) || 0) * 3 + 4; note = "приносит серебро"; }
+      if (b === "church") { value += 8; note = "благочестие и настроение"; }
+      if (b === "school") { value += 7; note = "знания и реформы"; }
+      if (b === "armory") { value += 10; note = "открывает ветку брони и клинков"; }
+      if (b === "bowyer") {
+        const needBow = Object.entries(eq).some(([ek, ev]) => {
+          const er = eqRules[ek];
+          if (!er || !ev || ev.unlocked === false || er.building !== "bowyer") return false;
+          const lv = Number(ev.level) || 0;
+          if (lv >= (Number(er.max) || 99)) return false;
+          return (Number(ev.workshop) || 0) < Math.max(lv + 1, Number(er.min_workshop) || 1);
+        });
+        value += needBow ? 16 : 3;
+        note = needBow ? "нужна для улучшения луков и самострелов" : "мастерская для снаряжения стрелков";
+      }
+      if (b === "saddler") { value += 5; note = "мастерская для конского снаряжения"; }
+      if (b === "winter_barn") { const wp = me.winter_provisions; if (!wp || !wp.prepared) { value += 26; note = wp && wp.ready ? "позволит заготовить зимние припасы (−20% расхода зерна зимой)" : "уменьшит расход зерна зимой на 20%"; } }
+      if (b === "granary_vault") { value += 4; }
+      if (b === "fort") { value += needDefense ? 16 : 4; note = "+30% к обороне области за уровень"; }
+      if (b === "military_hall") { value += 9; note = "+4 знания/ход и школа командиров"; }
+      if (b === "stable_district") { value += 8; note = "кони и рост войск"; }
+      if (b === "command_center") { value += 12; note = "+1 военный поход за ход"; }
+      if (!(value > 0)) continue;
+      const primary = resMap[b];
+      let best = null;
+      for (const pid of owned) {
+        const w = provinces[pid];
+        const sp = staticMap[pid] || { id: pid };
+        const p = { id: pid, terrain: sp.terrain, res: sp.res, rivers: sp.rivers, fishing_water: sp.fishing_water, neighbors: sp.neighbors || [] };
+        if (siteProblem(p, b, bd, w, data.rules)) continue;
+        const lvl = Number((w.b || {})[b]) || 0;
+        if (lvl >= (Number(bd.max) || 0)) continue;
+        if (bd.req_local_building && ((w.b || {})[bd.req_local_building] || 0) < (bd.req_local_level || 1)) continue;
+        if (b === "stable_district" || bd.req_neighbors) {
+          const req = bd.req_neighbors || { building: "stud", level: 3, count: 2 };
+          const nb = p.neighbors.filter(nid => provinces[nid] && provinces[nid].o === myId && !provinces[nid].reb && (((provinces[nid].b || {})[req.building]) || 0) >= req.level);
+          if (nb.length < req.count) continue;
+        }
+        const cost = costs[pid] && costs[pid][b];
+        if (!cost) continue;
+        const metric = primary ? (Number((perProv[pid] || {})[primary]) || 0) : (Number(w.pop) || 0);
+        const cw = costWeight(cost);
+        if (!best || metric > best.metric + 1e-6 || (Math.abs(metric - best.metric) < 1e-6 && cw < best.cw)) {
+          best = { pid, pname: w.name || sp.name || pid, lvl, cost, metric, cw };
+        }
+      }
+      if (!best) continue;
+      let val = value;
+      if (b === "fields" && (Number(best.cost.grain) || 0) > 0 && (Number(res.grain) || 0) < 100) { val *= 0.05; note = "нужно зерно на посев — сейчас его мало"; }
+      out.push({ key: b, name: bd.name || b, pid: best.pid, pname: best.pname, lvl: best.lvl, nextLvl: best.lvl + 1, cost: best.cost, affordable: canAffordCost(best.cost, res, 1), score: val / best.cw, value: val, note });
+    }
+    out.sort((a, b) => b.score - a.score);
+    return out;
+  }
+
+  function techAdvice(data, g) {
+    const me = g.me;
+    const res = me.realm.res || {};
+    const rules = data.rules && data.rules.techs || {};
+    const units = data.rules && data.rules.units || {};
+    const buildings = data.rules && data.rules.buildings || {};
+    const have = new Set(me.realm.techs || []);
+    const provinces = g.world.prov || {};
+    const myId = me.realm.id;
+    const owned = Object.keys(provinces).filter(id => provinces[id] && provinces[id].o === myId && !provinces[id].reb);
+    const lands = owned.length;
+    const maxLvl = b => Math.max(0, ...owned.map(id => ((provinces[id].b && provinces[id].b[b]) || 0)));
+    const list = [];
+    for (const [k, t] of Object.entries(rules)) {
+      if (have.has(k)) continue;
+      if ((t.req || []).some(x => !have.has(x))) continue;
+      if (t.min_lands && lands < t.min_lands) continue;
+      let gated = false;
+      for (const [b, lvl] of Object.entries(t.requires_buildings || {})) { if (maxLvl(b) < lvl) { gated = true; break; } }
+      if (gated) continue;
+      const cost = me.costs && me.costs.techs && me.costs.techs[k];
+      if (!cost) continue;
+      const fx = t.fx || {};
+      let value = 4;
+      let note = (t.desc || "").slice(0, 110);
+      if (fx.unlock) {
+        const u = units[fx.unlock];
+        if (u) {
+          value = u.kind === "siege" ? 26 : 22;
+          note = u.kind === "siege" ? `открывает осадные отряды «${u.name}» — для осады укреплений` : `открывает отряд «${u.name}» (${fmt1(u.atk)}/${fmt1(u.def)})`;
+        }
+      }
+      if (fx.unlock_b) {
+        const b = buildings[fx.unlock_b];
+        value += 10;
+        note = `открывает постройку «${b ? b.name : fx.unlock_b}»${b && b.desc ? " — " + String(b.desc).slice(0, 80) : ""}`;
+      }
+      if (t.desc) {
+        if (/[+%]/.test(t.desc)) value += 7;
+        if (/порядок/i.test(t.desc)) value += 6;
+        if (/потер/i.test(t.desc)) value += 4;
+      }
+      if (k === "poroki") { value = 28; note = "открывает осадные отряды «Пороки (осадные)» — для осады укреплений"; }
+      list.push({ k, name: t.name || k, branch: t.branch || "", cost, affordable: canAffordCost(cost, res, 1), score: value / costWeight(cost), value, note: note || "полезное улучшение" });
+    }
+    list.sort((a, b) => b.score - a.score);
+    return list;
+  }
+
+  function marketAdvice(data, g) {
+    const me = g.me;
+    const res = me.realm.res || {};
+    const mkt = me.market || {};
+    const rem = me.commerce && me.commerce.market_remaining || {};
+    const net = me.eco && me.eco.net || {};
+    const fullName = { grain: "Зерно", wood: "Дерево", iron: "Железо", stone: "Камень", furs: "Меха", horses: "Кони" };
+    const tips = [];
+    const prices = [];
+    for (const [r, p] of Object.entries(mkt)) {
+      prices.push({ r, name: fullName[r] || r, buy: Number(p.buy) || 0, sell: Number(p.sell) || 0, leftBuy: rem[r] ? Number(rem[r].buy) : null, leftSell: rem[r] ? Number(rem[r].sell) : null });
+      const n = Number(net[r]) || 0;
+      const stock = Number(res[r]) || 0;
+      if (n < 0 && stock < Math.abs(n) * 2 + 20) {
+        const need = Math.max(1, Math.ceil(Math.abs(n) - stock + 20));
+        const price = Number(p.buy) || 0;
+        const left = rem[r] ? Number(rem[r].buy) : null;
+        const nm = (fullName[r] || r).toLowerCase();
+        if (left != null && left <= 0) {
+          tips.push({ tone: r === "grain" ? "red" : "amber", title: `${r === "grain" ? "🌾" : "📦"} ${fullName[r] || r}: закупка на этот ход уже недоступна`, text: `Расход ${nm} ${fmt1(n)}/ход при запасе ${fmt1(stock)}. Лимит закупки на этот ход исчерпан (осталось 0) — в начале следующего хода купите ${fmt1(need)} ${RES_LABEL[r] || r} (≈ ${fmt1(need * price)} сер. по ${fmt2(price)} сер./шт.).` });
+        } else if (left != null) {
+          const qty = Math.min(need, left);
+          tips.push({ tone: r === "grain" ? "amber" : "amber", title: `${r === "grain" ? "🌾" : "📦"} Купить ${nm}: ${fmt1(qty)} шт.`, text: `Расход ${nm} ${fmt1(n)}/ход, запас ${fmt1(stock)}. Закупка ${fmt1(qty)} шт. по ${fmt2(price)} сер. ≈ ${fmt1(qty * price)} сер. (лимит на ход: ${fmt1(left)}).` });
+        } else {
+          tips.push({ tone: "amber", title: `${r === "grain" ? "🌾" : "📦"} Купить ${nm}: ${fmt1(need)} шт.`, text: `Расход ${nm} ${fmt1(n)}/ход, запас ${fmt1(stock)}. Нужно ≈ ${fmt1(need)} шт. по ${fmt2(price)} сер. ≈ ${fmt1(need * price)} сер.` });
+        }
+      }
+    }
+    return { tips, prices };
   }
 
   function unitRole(u) {
@@ -595,11 +792,24 @@
       totalDefGain += gd;
       plan.push({ type: "unit", u: step.u, qty, gainAtk: ga, gainDef: gd });
     }
+    const blds = buildingAdvice(data, g, needDefense);
+    let bldPick = null;
+    if (apLeft >= 1) {
+      bldPick = blds.find(b => b.affordable && canAffordCost(b.cost, budget, 1)) || null;
+      if (bldPick) { spend(bldPick.cost, 1); apLeft -= 1; plan.push({ type: "build", b: bldPick }); }
+    }
+    const techsAdv = techAdvice(data, g);
+    let techPick = null;
+    if (apLeft >= 1) {
+      techPick = techsAdv.find(t => t.affordable && canAffordCost(t.cost, budget, 1)) || null;
+      if (techPick) { spend(techPick.cost, 1); apLeft -= 1; plan.push({ type: "tech", t: techPick }); }
+    }
     let altEquip = null;
     if (apLeft >= 1) altEquip = eqs.find(e => (!eqPick || e.key !== eqPick.key) && canAffordCost(e.cost, budget, 1)) || null;
+    const mkt = marketAdvice(data, g);
 
     const warnings = [];
-    if ((Number(res.grain) || 0) < 100) {
+    if ((Number(res.grain) || 0) < 100 && !mkt.tips.some(t => /Зерно/i.test(t.title))) {
       const foodPct = Number(g.calendar && g.calendar.people_food_pct);
       const season = g.season ? String(g.season).replace(/^[^\p{L}]+/u, "").trim().toLowerCase() : "";
       const eat = foodPct > 100 ? `люди едят на ${Math.round(foodPct - 100)}% больше` : "расход еды повышен";
@@ -624,7 +834,12 @@
       { icon: "⚡", text: `${fmt1(ap)} ОД` }
     ];
 
-    return { headline, tone, date: g.date || "", season: g.season || "", wars, resChips, plan, totalAtkGain, totalDefGain, altEquip, warnings, picks, avail, comp, needDefense };
+    return {
+      headline, tone, date: g.date || "", season: g.season || "", wars, resChips, plan, totalAtkGain, totalDefGain, altEquip, warnings, picks, avail, comp, needDefense,
+      buildings: { pick: bldPick, list: blds.filter(x => x.affordable).slice(0, 3) },
+      techs: { pick: techPick, list: techsAdv.filter(x => x.affordable).slice(0, 2) },
+      market: mkt
+    };
   }
 
   function renderAdvisorHtml(m) {
@@ -644,11 +859,19 @@
           if (e.bDef) eff.push(`+${fmt1(e.bDef)}% к обороне ${fmt1(e.cnt)} отр. (≈ +${fmt1(e.gainDef)} к базе)`);
           return `<li class="rmb-plan-item"><span class="rmb-plan-num">${i + 1}</span><div class="rmb-plan-body"><b>🛠 Улучшить снаряжение: ${esc(e.name)} → ур. ${e.nextLevel}</b><div class="rmb-plan-detail">${esc(eff.join(" · "))}.<br>Цена: ${esc(fmtCost(e.cost))} · 1 ОД</div></div></li>`;
         }
+        if (st.type === "build") {
+          const b = st.b;
+          return `<li class="rmb-plan-item"><span class="rmb-plan-num">${i + 1}</span><div class="rmb-plan-body"><b>🏗 Построить: ${esc(b.name)} → ур. ${b.nextLvl}</b><div class="rmb-plan-detail">${esc(b.pname)} · ${esc(b.note)}.<br>Цена: ${esc(fmtCost(b.cost))} · 1 ОД</div></div></li>`;
+        }
+        if (st.type === "tech") {
+          const t = st.t;
+          return `<li class="rmb-plan-item"><span class="rmb-plan-num">${i + 1}</span><div class="rmb-plan-body"><b>📚 Исследовать: ${esc(t.name)}</b><div class="rmb-plan-detail">${esc(t.note)}.<br>Цена: ${esc(fmtCost(t.cost))} · 1 ОД</div></div></li>`;
+        }
         const u = st.u;
         return `<li class="rmb-plan-item"><span class="rmb-plan-num">${i + 1}</span><div class="rmb-plan-body"><b>👥 Нанять: ${esc(u.name)} ×${st.qty}</b><div class="rmb-plan-detail">+${esc(fmt1(st.gainAtk))} к натиску и +${esc(fmt1(st.gainDef))} к обороне (база).<br>Всего: ${esc(fmtCost(scaledCost(u.cost, st.qty)))} · 1 ОД</div></div></li>`;
       });
       parts.push(`<ol class="rmb-plan">${items.join("")}</ol>`);
-      parts.push(`<div class="rmb-plan-total">Итого по плану: <b>+${esc(fmt1(m.totalAtkGain))}</b> к натиску и <b>+${esc(fmt1(m.totalDefGain))}</b> к обороне (база) · шагов: ${m.plan.length} · ОД: ${m.plan.length}</div>`);
+      parts.push(`<div class="rmb-plan-total">Боевая прибавка плана: <b>+${esc(fmt1(m.totalAtkGain))}</b> к натиску и <b>+${esc(fmt1(m.totalDefGain))}</b> к обороне (база) · шагов: ${m.plan.length} · ОД: ${m.plan.length}</div>`);
     }
     if (m.altEquip) {
       const e = m.altEquip;
@@ -658,6 +881,38 @@
       parts.push(`<div class="rmb-adv-note">💡 Ещё выгодно: <b>${esc(e.name)} → ур. ${e.nextLevel}</b> — ${esc(eff.join(", "))}. Цена: ${esc(fmtCost(e.cost))} · 1 ОД.</div>`);
     }
     for (const w of m.warnings) parts.push(`<div class="rmb-adv-warn">⚠ ${esc(w)}</div>`);
+    if (m.market && m.market.tips.length) {
+      parts.push('<div class="rmb-section-title" style="margin-top:8px">🛒 Торговля и закупки</div>');
+      for (const tip of m.market.tips) {
+        parts.push(`<div class="rmb-adv-warn ${tip.tone === "red" ? "red" : ""}"><b>${esc(tip.title)}</b><div style="margin-top:2px;font-weight:400">${esc(tip.text)}</div></div>`);
+      }
+    }
+    if (m.buildings && m.buildings.list.length) {
+      parts.push('<div class="rmb-section-title" style="margin-top:8px">🏗 Что построить</div>');
+      for (const b of m.buildings.list) {
+        const inPlan = m.buildings.pick && m.buildings.pick.key === b.key && m.buildings.pick.pid === b.pid;
+        parts.push(`<div class="rmb-unit-card">
+          <div class="rmb-unit-head"><span class="rmb-unit-name">${esc(b.name)} → ур. ${b.nextLvl}</span><span class="rmb-badge uni">${esc(b.pname)}</span><span class="rmb-unit-avail ok">✓ по карману</span></div>
+          <div class="rmb-unit-stats">${esc(b.note)}</div>
+          <div class="rmb-unit-why">${esc(fmtCost(b.cost))} · 1 ОД${inPlan ? " · уже в плане выше" : ""}</div>
+        </div>`);
+      }
+    }
+    if (m.techs && m.techs.list.length) {
+      parts.push('<div class="rmb-section-title" style="margin-top:8px">📚 Что исследовать</div>');
+      for (const t of m.techs.list) {
+        const inPlan = m.techs.pick && m.techs.pick.k === t.k;
+        parts.push(`<div class="rmb-unit-card">
+          <div class="rmb-unit-head"><span class="rmb-unit-name">${esc(t.name)}</span><span class="rmb-badge uni">${esc(t.branch)}</span><span class="rmb-unit-avail ok">✓ по карману</span></div>
+          <div class="rmb-unit-stats">${esc(t.note)}</div>
+          <div class="rmb-unit-why">${esc(fmtCost(t.cost))} · 1 ОД${inPlan ? " · уже в плане выше" : ""}</div>
+        </div>`);
+      }
+    }
+    if (m.market && m.market.prices.length) {
+      const lines = m.market.prices.map(p => `${p.name}: купить ${fmt2(p.buy)} сер./шт. · продать ${fmt2(p.sell)}${p.leftBuy != null ? ` · лимит закупки на ход: ${fmt1(p.leftBuy)}` : ""}`);
+      parts.push(`<details class="rmb-units-all"><summary>💰 Цены рынка и лимиты закупки</summary><div class="rmb-details">${lines.map(esc).join("\n")}</div></details>`);
+    }
     return parts.join("");
   }
 
@@ -856,12 +1111,12 @@
   }
 
   const CSS = `
-#rmb-root{position:fixed;right:10px;bottom:70px;z-index:2147483647;font:13px/1.4 system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif;max-width:min(94vw,430px);color:#2b1d10}
-#rmb-panel{display:none;margin-bottom:8px;background:#fffdf5;border:1px solid #c9b58a;border-radius:16px;box-shadow:0 10px 30px rgba(0,0,0,.35);overflow:hidden}
-.rmb-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;background:#3c2414;color:#fdf6e3}
+#rmb-root{position:fixed;inset:0;z-index:2147483647;font:13px/1.4 system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif;color:#2b1d10;background:#fffdf5}
+#rmb-panel{display:flex;flex-direction:column;width:100%;height:100%;background:#fffdf5;overflow:hidden}
+.rmb-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;background:#3c2414;color:#fdf6e3;flex:0 0 auto}
 .rmb-title{font-weight:700;font-size:14px;white-space:nowrap}
 .rmb-chip{font-size:11px;background:rgba(255,255,255,.16);border-radius:999px;padding:2px 8px;white-space:nowrap}
-.rmb-body{padding:10px 12px 8px;display:flex;flex-direction:column;gap:10px;max-height:74vh;overflow-y:auto;-webkit-overflow-scrolling:touch}
+.rmb-body{flex:1 1 auto;padding:12px 14px 14px;display:flex;flex-direction:column;gap:12px;overflow-y:auto;-webkit-overflow-scrolling:touch;max-height:none}
 .rmb-section-title{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:#8a7350;margin-bottom:4px}
 .rmb-tiny{font-weight:400;text-transform:none;letter-spacing:0;color:#a08a66;font-size:10.5px}
 .rmb-army{display:flex;gap:6px}
@@ -915,8 +1170,8 @@
 .rmb-logs-wrap{margin-top:2px}
 .rmb-logs-wrap summary{font-size:11.5px;color:#8a7350;cursor:pointer;user-select:none;outline:none}
 .rmb-logs-body{max-height:130px;overflow:auto;background:#f8f2e2;border-radius:8px;padding:6px;margin-top:4px;font-size:11px;line-height:1.35;color:#4a4032}
-.rmb-controls{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 12px;border-top:1px solid #e3d6bb;background:#faf3e3}
-.rmb-btn{border:1px solid #c9b58a;background:#fffdf5;color:#2b1d10;border-radius:9px;padding:5px 10px;font-size:12px;font-weight:600;line-height:1.3}
+.rmb-controls{flex:0 0 auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 14px calc(8px + env(safe-area-inset-bottom));border-top:1px solid #e3d6bb;background:#faf3e3}
+.rmb-btn{border:1px solid #c9b58a;background:#fffdf5;color:#2b1d10;border-radius:10px;padding:7px 12px;font-size:12.5px;font-weight:600;line-height:1.3}
 .rmb-btn:active{background:#efe2c6}
 .rmb-auto{display:flex;align-items:center;gap:4px;font-size:11px;color:#6b5b45;flex:1 1 130px}
 .rmb-advisor{background:linear-gradient(180deg,#fff8e6,#fffdf5);border:1px solid #d9c08a;border-radius:14px;padding:9px 10px 8px}
@@ -934,7 +1189,8 @@
 .rmb-plan-detail{font-size:11.5px;color:#6b5b45;margin-top:1px}
 .rmb-plan-total{font-size:11.5px;color:#5a4a36;margin-top:6px;background:#f3ead7;border-radius:8px;padding:4px 8px;line-height:1.4}
 .rmb-adv-note{font-size:11.5px;color:#6b5b45;margin-top:6px;line-height:1.4}
-.rmb-adv-warn{font-size:11.5px;border-radius:8px;padding:5px 8px;margin-top:6px;background:#fbe9df;color:#8a3b1f;line-height:1.4}
+.rmb-adv-warn{font-size:11.5px;border-radius:8px;padding:6px 9px;margin-top:6px;background:#f6e4c2;color:#7a5210;line-height:1.4}
+.rmb-adv-warn.red{background:#fbe1db;border:1px solid #e0a394;color:#8a2f1f}
 .rmb-unit-card{background:#fff;border:1px solid #e3d6bb;border-radius:11px;padding:7px 9px;margin-bottom:6px}
 .rmb-unit-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .rmb-unit-name{font-weight:700;font-size:12.5px}
@@ -946,7 +1202,6 @@
 .rmb-unit-stats b{color:#2b1d10}
 .rmb-unit-why{font-size:11px;color:#7a684d;margin-top:3px;line-height:1.35}
 .rmb-units-all summary{font-size:11.5px;color:#8a7350;cursor:pointer;user-select:none;outline:none;margin-top:2px}
-.rmb-fab{width:48px;height:48px;border-radius:50%;border:0;background:#3c2414;color:#fff;font-size:21px;box-shadow:0 4px 14px rgba(0,0,0,.35);margin-left:auto;display:block}
 `;
 
   function injectCss() {
@@ -1053,18 +1308,7 @@
 
     panel.append(head, body, controls);
 
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "rmb-fab";
-    btn.textContent = "🤖";
-    btn.title = "Монитор и советник";
-    btn.onclick = () => {
-      panel.style.display = panel.style.display === "none" ? "block" : "none";
-      renderStatus();
-      renderLogs();
-    };
-
-    root.append(panel, btn);
+    root.append(panel);
     document.body.appendChild(root);
 
     st.ui = { root, panel, status, advisor, summary, units, list, logs, toggle, autoChk };
