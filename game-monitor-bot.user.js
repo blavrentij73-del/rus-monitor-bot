@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Русь. Время Орды — мобильный монитор-бот
 // @namespace    local.rus-monitor
-// @version      1.5.1
-// @description  Монитор и советник стратега: прогноз боя по летописи, планировщик походов, выполнение шагов с подтверждением, умные закупки, разведка, экономика, вкладки и PWA
+// @version      1.6.0
+// @description  Монитор и советник стратега: прогноз боя по летописи, планировщик походов, выполнение плана с подтверждением, умные закупки, уведомления, риск-детектор, графики, настройки и PWA
 // @match        https://rus.peterson.website/web/*
 // @include      https://rus.peterson.website:2087/web/*
 // @downloadURL  https://raw.githubusercontent.com/blavrentij73-del/rus-monitor-bot/main/game-monitor-bot.user.js
@@ -37,6 +37,10 @@
     insights: null,
     history: [],
     mktHistory: { days: {} },
+    econHistory: { days: {} },
+    settings: null,
+    lastG: null,
+    lastSm: null,
     advModel: null,
     planner: null,
     recon: null,
@@ -51,11 +55,17 @@
     unitsHtml: "",
     summaryHtml: "",
     cardsHtml: "",
+    historyDays: {},
+    predictions: [],
+    accuracy: { total: 0, correct: 0, checks: [] },
+    alerts: {},
     lastDay: null,
     lastTick: null,
     done: new Set(),
     ui: null
   };
+
+  const DEFAULT_SETTINGS = { autoBuy: false, autoBuyPrice: 2, grainTarget: 200, maxSilverPerPlan: 0, notify: true, sound: true, dark: false, big: false, compact: false };
 
   let tg = null;
   let headers = null;
@@ -79,6 +89,186 @@
 
   function saveLSStr(key, val) {
     try { localStorage.setItem(key, String(val)); } catch (e) {}
+  }
+
+  function getSettings() {
+    if (!st.settings) st.settings = Object.assign({}, DEFAULT_SETTINGS, loadLS("rmb-settings-v1", {}) || {});
+    return st.settings;
+  }
+
+  function saveSettings() { saveLS("rmb-settings-v1", getSettings()); }
+
+  function applyTheme() {
+    const s = getSettings();
+    if (!st.ui || !st.ui.root) return;
+    st.ui.root.classList.toggle("rmb-dark", !!s.dark);
+    st.ui.root.classList.toggle("rmb-big", !!s.big);
+    st.ui.root.classList.toggle("rmb-compact", !!s.compact);
+  }
+
+  function playAlarm() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = "sine";
+      o.frequency.value = 660;
+      g.gain.setValueAtTime(0.0001, ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.15, ctx.currentTime + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.55);
+      o.connect(g);
+      g.connect(ctx.destination);
+      o.start();
+      o.stop(ctx.currentTime + 0.6);
+      setTimeout(() => { try { ctx.close(); } catch (e) {} }, 1000);
+    } catch (e) {}
+  }
+
+  function notifyUser(title, body, urgent) {
+    const s = getSettings();
+    if (urgent && s.sound) playAlarm();
+    if (!s.notify) return;
+    try {
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") new Notification(title, { body });
+    } catch (e) {}
+  }
+
+  function updateDayHistory(g) {
+    try {
+      const me = g.me;
+      if (!me || !me.realm) return;
+      const res = me.realm.res || {};
+      const eco = me.eco || {};
+      const days = st.historyDays || (st.historyDays = {});
+      days[String(g.day)] = {
+        silver: Math.round((Number(res.silver) || 0) * 10) / 10,
+        grain: Math.round((Number(res.grain) || 0) * 10) / 10,
+        army: Number(eco.army) || 0,
+        wood: Math.round((Number(res.wood) || 0) * 10) / 10,
+        iron: Math.round((Number(res.iron) || 0) * 10) / 10,
+        grainNet: Math.round((Number(eco.net && eco.net.grain) || 0) * 10) / 10
+      };
+      const ks = Object.keys(days).map(Number).sort((a, b) => a - b);
+      while (ks.length > 20) delete days[ks.shift()];
+      saveLS("rmb-state-history-v1", days);
+    } catch (e) {}
+  }
+
+  function sparkline(values, color) {
+    const nums = (values || []).map(Number);
+    if (!nums.length) return "";
+    const w = 220, h = 42, pad = 4;
+    const min = Math.min(...nums), max = Math.max(...nums);
+    const span = max - min || 1;
+    const pts = nums.map((v, i) => {
+      const x = nums.length === 1 ? w / 2 : pad + (i * (w - pad * 2)) / (nums.length - 1);
+      const y = h - pad - ((v - min) / span) * (h - pad * 2);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(" ");
+    return `<svg class="rmb-spark" viewBox="0 0 ${w} ${h}" width="100%" height="42" preserveAspectRatio="none"><polyline fill="none" stroke="${color || "#3c2414"}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="${pts}"/></svg>`;
+  }
+
+  function recordForecast(g, c, t, forecast) {
+    try {
+      if (!forecast) return;
+      if (!Array.isArray(st.predictions)) st.predictions = [];
+      if (st.predictions.some(x => x && x.id === c.id)) return;
+      const realm = (g.world.realms || []).find(r => r.id === c.realm);
+      st.predictions.push({ id: c.id, day: g.day, realmId: c.realm, realmName: realm ? realm.name : c.realm, targetId: c.target, targetName: t.name, predWinAtt: !!forecast.win, pAtt: forecast.pAtt, ratio: forecast.ratio });
+      if (st.predictions.length > 80) st.predictions = st.predictions.slice(-80);
+      saveLS("rmb-predictions-v1", st.predictions);
+    } catch (e) {}
+  }
+
+  function checkForecastAccuracy() {
+    try {
+      const battles = st.chronicle && st.chronicle.battles || [];
+      if (!Array.isArray(st.predictions) || !st.predictions.length || !battles.length) return;
+      const acc = st.accuracy || (st.accuracy = { total: 0, correct: 0, checks: [] });
+      if (!Array.isArray(acc.checks)) acc.checks = [];
+      let changed = false;
+      for (const pred of st.predictions) {
+        if (!pred || pred.done) continue;
+        const hit = battles.find(b => {
+          if (!b || b.attacker !== pred.realmId || b.win == null) return false;
+          const bDay = Number(b.day != null ? b.day : (b.turn != null ? b.turn : (b.turn_no != null ? b.turn_no : 0)));
+          if (bDay && pred.day && bDay < pred.day) return false;
+          const tgt = b.province != null ? b.province : (b.prov != null ? b.prov : (b.province_id != null ? b.province_id : b.target));
+          if (tgt != null && tgt !== pred.targetId) return false;
+          return true;
+        });
+        if (!hit) continue;
+        pred.done = true;
+        pred.actualWin = !!hit.win;
+        pred.ok = !!hit.win === !!pred.predWinAtt;
+        acc.total += 1;
+        if (pred.ok) acc.correct += 1;
+        acc.checks.push({ day: pred.day, realm: pred.realmName, target: pred.targetName, pred: !!pred.predWinAtt, actual: !!hit.win, ok: pred.ok });
+        if (acc.checks.length > 20) acc.checks = acc.checks.slice(-20);
+        changed = true;
+      }
+      if (changed) { saveLS("rmb-predictions-v1", st.predictions); saveLS("rmb-accuracy-v1", acc); }
+    } catch (e) {}
+  }
+
+  function runAlerts(data, g, foreign) {
+    try {
+      const me = g.me;
+      if (!me || !me.realm) return;
+      const res = me.realm.res || {};
+      const eco = me.eco || {};
+      const net = eco.net || {};
+      const A = st.alerts || (st.alerts = {});
+      const grainNet = Number(net.grain) || 0;
+      const grain = Number(res.grain) || 0;
+      const myId = me.realm.id;
+      const atkIds = [];
+      for (const c of foreign) {
+        if (c.mode !== "attack" && c.mode !== "raid") continue;
+        const t = targetInfo(data, g, c);
+        if (!t.self) continue;
+        atkIds.push(String(c.id));
+        if (!(A.seenAttackIds || []).includes(String(c.id))) {
+          const realm = (g.world.realms || []).find(r => r.id === c.realm) || {};
+          const p = powerOf(data, g, c.units);
+          const body = `${realm.name || c.realm} → ${t.name} · натиск ${fmt1(p.atk)} (база) · ~${c.eta ?? "?"} х.`;
+          log("СРОЧНО: " + body);
+          notifyUser("Русь: идёт атака на вашу область!", body, true);
+          try { tg.HapticFeedback?.notificationOccurred("warning"); } catch (e) {}
+        }
+      }
+      A.seenAttackIds = atkIds;
+      const remBuy = me.commerce && me.commerce.market_remaining && me.commerce.market_remaining.grain ? Number(me.commerce.market_remaining.grain.buy) : null;
+      const grainPrice = Number(me.market && me.market.grain && me.market.grain.buy) || 0;
+      if (remBuy != null && remBuy > 0 && A.prevGrainRem === 0 && grainNet < 0) {
+        const need = Math.max(1, Math.ceil(Math.abs(grainNet) - grain + 20));
+        const qty = Math.min(need, remBuy);
+        const body = `Лимит закупки зерна обновился: можно купить ${fmt1(qty)} зер. ≈ ${fmt1(qty * grainPrice)} сер.`;
+        log(body);
+        notifyUser("Русь: лимит закупки зерна обновился", body, false);
+      }
+      A.prevGrainRem = remBuy;
+      if (grainNet < 0 && grain < Math.abs(grainNet)) {
+        if (A.grainEmptyDay !== g.day) {
+          A.grainEmptyDay = g.day;
+          const body = `Запаса зерна (${fmt1(grain)}) не хватит до конца хода: расход ${fmt1(grainNet)}. Срочно купите зерно или сократите расход.`;
+          log(body);
+          notifyUser("Русь: зерно заканчивается", body, true);
+        }
+      }
+      const cal = g.calendar || {};
+      const fcDay = Number(cal.forecast_day);
+      if (Number.isFinite(fcDay) && fcDay - Number(g.day) <= 3 && fcDay - Number(g.day) >= 0) {
+        if (A.winterSoonDay !== g.day) {
+          A.winterSoonDay = g.day;
+          const wp = me.winter_provisions;
+          const body = `Скоро зима (${cal.forecast || "зима"} через ${Math.max(0, fcDay - Number(g.day))} х.). ${wp && !wp.prepared ? "Зимние припасы не заготовлены — проверьте припасы и зерно." : "Проверьте запасы зерна и припасов."}`;
+          notifyUser("Русь: скоро зима", body, false);
+        }
+      }
+    } catch (e) {}
   }
 
   async function waitTelegram(timeoutMs = 30000) {
@@ -135,6 +325,32 @@
         while (ks.length > 25) delete days[ks.shift()];
         saveLS("rmb-mkt-history-v1", st.mktHistory);
       }
+    } catch (e) {}
+  }
+
+  function updateEconHistory(g) {
+    try {
+      const me = g.me;
+      if (!me || !me.realm) return;
+      if (!st.econHistory || typeof st.econHistory !== "object") st.econHistory = { days: {} };
+      const days = st.econHistory.days || (st.econHistory.days = {});
+      const key = String(g.day);
+      const eco = me.eco || {};
+      const res = me.realm.res || {};
+      const r = me.army_rating || {};
+      days[key] = {
+        army: Number(eco.army) || 0,
+        silver: Number(res.silver) || 0,
+        grain: Number(res.grain) || 0,
+        netGrain: Number(eco.net && eco.net.grain) || 0,
+        power: Number(r.power) || 0,
+        attack: Number(r.attack) || 0,
+        defense: Number(r.defense) || 0,
+        grainPrice: Number(me.market && me.market.grain && me.market.grain.buy) || 0
+      };
+      const ks = Object.keys(days).map(Number).sort((a, b) => a - b);
+      while (ks.length > 30) delete days[ks.shift()];
+      saveLS("rmb-econ-history-v1", st.econHistory);
     } catch (e) {}
   }
 
@@ -782,6 +998,36 @@
     return { tips, prices };
   }
 
+  function deficitTips(data, g, avail) {
+    const me = g.me;
+    const res = me.realm.res || {};
+    const mkt = me.market || {};
+    const rem = me.commerce && me.commerce.market_remaining || {};
+    const fullName = { grain: "Зерно", wood: "Дерево", iron: "Железо", stone: "Камень", furs: "Меха", horses: "Кони" };
+    const tips = [];
+    const cands = (avail || []).filter(x => !x.isSupport).slice(0, 2);
+    for (const u of cands) {
+      const wantQty = u.kind === "cav" ? 5 : 8;
+      const cost = scaledCost(u.cost, wantQty);
+      for (const r of Object.keys(cost)) {
+        if (!(r in mkt) || !(Number(cost[r]) > 0)) continue;
+        const have = Number(res[r]) || 0;
+        const miss = cost[r] - have;
+        if (!(miss > 0)) continue;
+        const needBuy = Math.ceil(miss);
+        const left = rem[r] ? Number(rem[r].buy) : 0;
+        if (!(left > 0)) continue;
+        const price = Number(mkt[r] && mkt[r].buy) || 0;
+        if (!(price > 0)) continue;
+        const qty = Math.min(needBuy, left);
+        const costSilver = qty * price;
+        if (costSilver > (Number(res.silver) || 0) * 0.9) continue;
+        tips.push({ tone: "amber", res: r, qty, price, title: `Купить ${(fullName[r] || r).toLowerCase()}: ${fmt1(qty)} шт.`, text: `Не хватает ${fmt1(miss)} ${RES_LABEL[r] || r} на ${u.name} ×${wantQty}. Покупка ${fmt1(qty)} шт. по ${fmt2(price)} сер. ≈ ${fmt1(costSilver)} сер.` });
+      }
+    }
+    return tips.slice(0, 2);
+  }
+
   function avgNum(arr) {
     return arr && arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
   }
@@ -790,12 +1036,14 @@
     const num = x => { if (typeof x === "number") return x; const m = String(x == null ? "" : x).replace(",", ".").match(/-?\d+(?:\.\d+)?/); return m ? parseFloat(m[0]) : 0; };
     const partVal = (parts, name) => { const e = (parts || []).find(p => p && p[0] === name); return e ? e[1] : null; };
     const sumUnits = o => Object.values(o || {}).reduce((a, v) => a + (Number(v) || 0), 0);
-    const attSamples = [], defSamples = [], rebelDefSamples = [], byAtt = {}, byDef = {}, rebelMilitia = [], winLoss = [], loseLoss = [];
+    const attSamples = [], defSamples = [], rebelDefSamples = [], byAtt = {}, byDef = {}, defPowByRealm = {}, attPowByRealm = {}, rebelMilitia = [], winLoss = [], loseLoss = [];
     const push = (map, id, val) => { if (!id || !(val > 0)) return; (map[id] = map[id] || []).push(val); };
     for (const b of battles || []) {
       if (!b) continue;
       const ap = b.att_parts || [], dp = b.def_parts || [];
       const pw = Array.isArray(b.power) ? b.power : [0, 0];
+      if (b.attacker && num(pw[0]) > 0) push(attPowByRealm, b.attacker, num(pw[0]));
+      if (b.defender && num(pw[1]) > 0) push(defPowByRealm, b.defender, num(pw[1]));
       const attBase = num(partVal(ap, "Войско"));
       if (attBase > 0 && num(pw[0]) > 0) { const r = num(pw[0]) / attBase; if (r > 0.3 && r < 6) { attSamples.push(r); push(byAtt, b.attacker, r); } }
       let defBase = 0, has = false;
@@ -814,10 +1062,11 @@
     const norm = v => v == null ? null : Math.max(0, Math.min(1, v));
     const wl = norm(avgNum(winLoss)), ll = norm(avgNum(loseLoss));
     return {
-      attSamples, defSamples, byAtt, byDef,
+      attSamples, defSamples, byAtt, byDef, defPowByRealm, attPowByRealm,
       avgAtt: avgNum(attSamples) || 1.8,
       avgDef: avgNum(defSamples) || 1.3,
       avgRebelDef: avgNum(rebelDefSamples) || 1.05,
+      avgDefPow: avgNum(defSamples.map(r => r)) || 0,
       militiaRatio: Math.max(0.25, Math.min(0.5, avgNum(rebelMilitia) || 0.37)),
       winnerLoss: wl != null ? wl : 0.15,
       loserLoss: ll != null ? ll : 0.4
@@ -828,26 +1077,36 @@
     if (!insights || !(p.landCount > 0)) return null;
     const realmHist = insights.byAtt[c.realm] || [];
     const attMult = realmHist.length ? avgNum(realmHist) : insights.avgAtt;
-    const attPower = p.atk * attMult;
+    let attPower = p.atk * attMult;
+    let penaltyNote = "";
+    if (c.use_water && (c.mode === "attack" || c.mode === "amphibious")) {
+      attPower *= 0.90;
+      penaltyNote = " · высадка десанта ×0.90";
+    }
     const rate = fortPerLevel(data);
     const fm = 1 + t.fort * rate;
-    let defPower = null, defNote = "";
+    let defPower = null, defNote = "", defSample = 0;
     if (t.reb) {
       const mil = Math.round(t.gar * insights.militiaRatio);
       const defBase = (t.gar + mil) * 2 * fm;
       defPower = defBase * insights.avgRebelDef;
-      defNote = `гарнизон ${fmt1(t.gar)} + местное ополчение ≈${fmt1(mil)}`;
+      defNote = `гарнизон ${fmt1(t.gar)} + местное ополчение ≈${fmt1(mil)}${t.fort ? ` · острог ×${fmt2(fm)}` : ""}`;
     } else if (t.self) {
       const r = g.me && g.me.army_rating;
-      if (r) { defPower = Number(r.defense) * fm; defNote = "ваша рать (точно)"; }
-    } else if (t.realm) {
-      return null;
+      if (r) { defPower = Number(r.defense) * fm; defNote = `ваша рать (точно)${t.fort ? ` · острог ×${fmt2(fm)}` : ""}`; }
+    } else if (t.ownerId) {
+      const arr = insights.defPowByRealm && insights.defPowByRealm[t.ownerId];
+      if (arr && arr.length) {
+        defPower = avgNum(arr) * (t.fort ? fm : 1);
+        defSample = arr.length;
+        defNote = `средняя защита державы ${t.ownerName} по летописи (боёв: ${arr.length})${t.fort ? ` · острог ×${fmt2(fm)}` : ""}`;
+      } else return null;
     }
     if (!(defPower > 0)) return null;
     const ratio = attPower / defPower;
     const win = ratio >= 1;
     const pAtt = (ratio * ratio) / (ratio * ratio + 1);
-    return { attPower, defPower, ratio, win, pAtt, attMult, sample: realmHist.length, defNote, winnerLoss: insights.winnerLoss, loserLoss: insights.loserLoss };
+    return { attPower, defPower, ratio, win, pAtt, attMult, sample: realmHist.length, defSample, penaltyNote, defNote, winnerLoss: insights.winnerLoss, loserLoss: insights.loserLoss };
   }
 
   function plannerModel(data, g, insights) {
@@ -904,10 +1163,22 @@
       const estAtk = atkBase * ourAtkMult;
       if (!(estAtk >= defEst * 0.9)) continue;
       const chosenList = Object.entries(chosen).map(([k, n]) => ({ k, n, name: rules[k] && rules[k].name || k }));
-      targets.push({ id, name: pv.name || sp.name || id, terrain: data.rules.terrain && data.rules.terrain[sp.terrain] || sp.terrain || "—", gar, mil, fort, defEst, chosen, chosenList, atkBase, estAtk, ratio: estAtk / defEst, homeDefPct: currentDef > 0 ? (remainDefBase * ourDefMult / currentDef) : 0, hops: dist[id] != null ? dist[id] : null });
+      const riverRisk = !!(sp.rivers && sp.rivers.length && !Number(pv.bridge || 0));
+      targets.push({ id, name: pv.name || sp.name || id, terrain: data.rules.terrain && data.rules.terrain[sp.terrain] || sp.terrain || "—", gar, mil, fort, defEst, chosen, chosenList, atkBase, estAtk, ratio: estAtk / defEst, homeDefPct: currentDef > 0 ? (remainDefBase * ourDefMult / currentDef) : 0, hops: dist[id] != null ? dist[id] : null, riverRisk });
     }
     targets.sort((a, b) => (a.defEst + (a.hops == null ? 25 : a.hops) * 12) - (b.defEst + (b.hops == null ? 25 : b.hops) * 12));
-    return { targets: targets.slice(0, 3), ourAtkMult, ourDefMult };
+    const ourAttack = Number(r.attack) || comp.atk * ourAtkMult;
+    const warAdvice = [];
+    for (const realm of (g.world.realms || [])) {
+      if (!realm || realm.rel !== "war") continue;
+      const arr = insights.defPowByRealm && insights.defPowByRealm[realm.id] || [];
+      const avgDef = arr.length ? avgNum(arr) : null;
+      if (avgDef && avgDef > 0) {
+        const ratio = ourAttack / avgDef;
+        warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef, battles: arr.length, ratio, pAtt: (ratio * ratio) / (ratio * ratio + 1) });
+      } else warAdvice.push({ name: realm.name, army: Number(realm.army) || 0, avgDef: null, battles: 0, ratio: null, pAtt: null });
+    }
+    return { targets: targets.slice(0, 3), ourAtkMult, ourDefMult, warAdvice, ourAttack, accuracy: st.accuracy || null };
   }
 
   function reconModel(data, g) {
@@ -948,9 +1219,20 @@
     }
     const fcDay = Number(cal.forecast_day);
     const daysToForecast = Number.isFinite(fcDay) ? Math.max(0, fcDay - Number(g.day || 0)) : null;
+    const monthIndex = Number.isFinite(Number(cal.month_index)) ? Number(cal.month_index) : null;
+    const winterSoon = (daysToForecast != null && daysToForecast <= 7) || (monthIndex != null && monthIndex >= 6 && monthIndex <= 8);
+    const stockGrain = Number(res.grain) || 0;
+    const netGrain = Number(net.grain) || 0;
+    const grainDays = netGrain < 0 ? stockGrain / -netGrain : null;
+    const hist = st.econHistory && st.econHistory.days || {};
+    const keys = Object.keys(hist).map(Number).sort((a, b) => a - b);
+    const ser = f => keys.map(d => Number(hist[d][f]) || 0);
+    const series = { days: keys, silver: ser("silver"), grain: ser("grain"), army: ser("army"), power: ser("power"), grainPrice: ser("grainPrice") };
+    const storage = Number(eco.storage) || 0;
     return {
       nets, netSilver: Number(net.silver) || 0, tax: Number(eco.tax) || 0, food: Number(eco.food) || 0, pop: Number(eco.pop) || 0, manpower: Number(eco.manpower) || 0,
-      season: g.season || "", month: cal.month || "", year: cal.year || "", winter: cal.winter || "", forecast: cal.forecast || "", daysToForecast, winterTip
+      season: g.season || "", month: cal.month || "", year: cal.year || "", winter: cal.winter || "", forecast: cal.forecast || "", daysToForecast, monthIndex, winterSoon,
+      stockGrain, stockSilver: Number(res.silver) || 0, netGrain, grainDays, series, storage, winterTip
     };
   }
 
@@ -1023,15 +1305,22 @@
     const spend = (cost, mult) => {
       for (const r of Object.keys(cost || {})) budget[r] = (Number(budget[r]) || 0) - (Number(cost[r]) || 0) * mult;
     };
+    const silverLimit = Number(st.settings && st.settings.maxSilverPerPlan) || 0;
+    let silverSpent = 0;
+    const canSpendSilver = cost => {
+      const s = Number(cost && cost.silver) || 0;
+      return !silverLimit || silverSpent + s <= silverLimit + 1e-9;
+    };
     const plan = [];
     let totalAtkGain = 0, totalDefGain = 0;
 
     const eqs = equipmentAdvice(data, g, defenseMode);
     let eqPick = null;
     if (apLeft >= 1) {
-      eqPick = eqs.find(e => canAffordCost(e.cost, budget, 1)) || null;
+      eqPick = eqs.find(e => canAffordCost(e.cost, budget, 1) && canSpendSilver(e.cost)) || null;
       if (eqPick) {
         spend(eqPick.cost, 1);
+        silverSpent += Number(eqPick.cost.silver) || 0;
         apLeft -= 1;
         totalAtkGain += eqPick.gainAtk;
         totalDefGain += eqPick.gainDef;
@@ -1055,9 +1344,14 @@
     }
     for (const step of order) {
       if (apLeft < 1) break;
-      const qty = Math.min(maxAffordableCost(step.u.cost, budget), step.cap);
+      let qty = Math.min(maxAffordableCost(step.u.cost, budget), step.cap);
+      if (silverLimit > 0) {
+        const per = Number(step.u.cost.silver) || 0;
+        if (per > 0) qty = Math.min(qty, Math.max(0, Math.floor((silverLimit - silverSpent + 1e-9) / per)));
+      }
       if (qty < 1) continue;
       spend(step.u.cost, qty);
+      silverSpent += (Number(step.u.cost.silver) || 0) * qty;
       apLeft -= 1;
       const ga = step.u.atk * qty;
       const gd = step.u.def * qty;
@@ -1068,32 +1362,65 @@
     const blds = buildingAdvice(data, g, defenseMode);
     let bldPick = null;
     if (apLeft >= 1) {
-      bldPick = blds.find(b => b.affordable && canAffordCost(b.cost, budget, 1)) || null;
-      if (bldPick) { spend(bldPick.cost, 1); apLeft -= 1; plan.push({ type: "build", b: bldPick }); }
+      bldPick = blds.find(b => b.affordable && canAffordCost(b.cost, budget, 1) && canSpendSilver(b.cost)) || null;
+      if (bldPick) { spend(bldPick.cost, 1); silverSpent += Number(bldPick.cost.silver) || 0; apLeft -= 1; plan.push({ type: "build", b: bldPick }); }
     }
     const techsAdv = techAdvice(data, g);
     let techPick = null;
     if (apLeft >= 1) {
-      techPick = techsAdv.find(t => t.affordable && canAffordCost(t.cost, budget, 1)) || null;
-      if (techPick) { spend(techPick.cost, 1); apLeft -= 1; plan.push({ type: "tech", t: techPick }); }
+      techPick = techsAdv.find(t => t.affordable && canAffordCost(t.cost, budget, 1) && canSpendSilver(t.cost)) || null;
+      if (techPick) { spend(techPick.cost, 1); silverSpent += Number(techPick.cost.silver) || 0; apLeft -= 1; plan.push({ type: "tech", t: techPick }); }
     }
     const mkt = marketAdvice(data, g);
+    for (const tip of deficitTips(data, g, avail)) mkt.tips.push(tip);
     for (const tip of mkt.tips) {
       if (!tip.res || !(tip.qty > 0) || !(tip.price > 0)) continue;
       if (apLeft < 1) break;
       const cost = { silver: tip.qty * tip.price };
-      if (!canAffordCost(cost, budget, 1)) continue;
+      if (!canAffordCost(cost, budget, 1) || !canSpendSilver(cost)) continue;
       spend(cost, 1);
+      silverSpent += Number(cost.silver) || 0;
       apLeft -= 1;
       tip.inPlan = true;
       plan.push({ type: "buy", res: tip.res, qty: tip.qty, price: tip.price, cost });
     }
     let altEquip = null;
-    if (apLeft >= 1) altEquip = eqs.find(e => (!eqPick || e.key !== eqPick.key) && canAffordCost(e.cost, budget, 1)) || null;
+    if (apLeft >= 1) altEquip = eqs.find(e => (!eqPick || e.key !== eqPick.key) && canAffordCost(e.cost, budget, 1) && canSpendSilver(e.cost)) || null;
     let equipmentNote = "";
     if (!eqs.length) equipmentNote = "Улучшения снаряжения пока недоступны: сначала постройте нужную мастерскую — Лучную, Доспешную или Шорную.";
     else if (!eqPick && !altEquip) equipmentNote = "На улучшение снаряжения сейчас не хватает ресурсов — копите или покупайте нужное.";
     const economy = economyModel(data, g);
+    const planCosts = {};
+    for (const stp of plan) {
+      const c = stepCostObj(stp);
+      for (const [r, v] of Object.entries(c || {})) planCosts[r] = (Number(planCosts[r]) || 0) + (Number(v) || 0);
+    }
+    economy.planCosts = planCosts;
+    economy.planSilver = Number(planCosts.silver) || 0;
+    economy.silverAfterPlan = (Number(res.silver) || 0) - economy.planSilver;
+    const risks = [];
+    const stats = me.realm.stats || {};
+    const statTarget = k => { const v = Number(me.targets && me.targets[k] && me.targets[k].target); return Number.isFinite(v) ? v : null; };
+    const happiness = Number(stats.happiness);
+    const happyTarget = statTarget("happiness");
+    if (Number.isFinite(happiness) && ((happyTarget != null && happiness < happyTarget * 0.75) || (happyTarget == null && happiness < 40))) {
+      risks.push({ tone: "amber", text: `Настроение народа низкое: ${fmt1(happiness)}${happyTarget != null ? ` при цели ${fmt1(happyTarget)}` : ""} — боевой дух и сборы могут просесть.` });
+    }
+    const morale = Number(stats.morale);
+    const moraleTarget = statTarget("morale");
+    if (Number.isFinite(morale) && ((moraleTarget != null && morale < moraleTarget * 0.75) || (moraleTarget == null && morale < 40))) {
+      risks.push({ tone: "amber", text: `Дух войска низкий: ${fmt1(morale)}${moraleTarget != null ? ` при цели ${fmt1(moraleTarget)}` : ""} — рать слабее обычного.` });
+    }
+    const favor = Number(stats.horde_favor);
+    if (Number.isFinite(favor) && favor < 30) risks.push({ tone: "amber", text: `Милость Орды низкая: ${fmt1(favor)} — возможны требования и набеги.` });
+    const anger = Number(me.anger);
+    if (Number.isFinite(anger) && anger >= 60) risks.push({ tone: "red", text: `Гнев Орды ${fmt1(anger)}/100 — возможен карательный набег.` });
+    else if (Number.isFinite(anger) && anger >= 50) risks.push({ tone: "amber", text: `Гнев Орды ${fmt1(anger)}/100 — при 60+ возможен карательный набег.` });
+    if (me.famine) risks.push({ tone: "red", text: `В державе голод${Number(me.famine) > 0 ? ` уже ${me.famine} ход(а)` : ""} — срочно закупите зерно или снизьте расход.` });
+    if (economy.grainDays != null && economy.grainDays < 3) risks.push({ tone: "red", text: `Зерна хватит примерно на ${fmt1(economy.grainDays)} х. (баланс ${fmt1(economy.netGrain)}/ход) — нужна закупка или экономия.` });
+    else if (economy.grainDays != null && economy.grainDays < 6) risks.push({ tone: "amber", text: `Зерна осталось примерно на ${fmt1(economy.grainDays)} х. (баланс ${fmt1(economy.netGrain)}/ход) — держите запас под контролем.` });
+    if (economy.winterSoon && economy.winterTip) risks.push({ tone: "amber", text: economy.winterTip });
+    if (economy.storage > 0 && Number(res.grain) > economy.storage * 0.95) risks.push({ tone: "amber", text: `Зернохранилище почти заполнено (${fmt1(res.grain)} из ${fmt1(economy.storage)}) — зерно может начать пропадать.` });
 
     const warnings = [];
     if ((Number(res.grain) || 0) < 100 && !mkt.tips.some(t => /Зерно/i.test(t.title))) {
@@ -1122,7 +1449,7 @@
     ];
 
     return {
-      headline, tone, date: g.date || "", season: g.season || "", wars, resChips, plan, totalAtkGain, totalDefGain, altEquip, equipmentNote, warnings, picks, avail, comp, needDefense, style: pref,
+      headline, tone, date: g.date || "", season: g.season || "", wars, resChips, plan, totalAtkGain, totalDefGain, altEquip, equipmentNote, warnings, risks, picks, avail, comp, needDefense, style: pref,
       equipment: { pick: eqPick, alt: altEquip, list: eqs.slice(0, 5), note: equipmentNote },
       buildings: { pick: bldPick, list: blds.filter(x => x.affordable).slice(0, 4) },
       techs: { pick: techPick, list: techsAdv.filter(x => x.affordable).slice(0, 3) },
@@ -1165,7 +1492,14 @@
         return `<li class="rmb-plan-item"><span class="rmb-plan-num">${i + 1}</span><div class="rmb-plan-body"><b>👥 Нанять: ${esc(u.name)} ×${st.qty}</b><div class="rmb-plan-detail">+${esc(fmt1(st.gainAtk))} к натиску и +${esc(fmt1(st.gainDef))} к обороне (база).<br>Всего: ${esc(fmtCost(scaledCost(u.cost, st.qty)))} · 1 ОД</div>${actBtn(i)}</div></li>`;
       });
       parts.push(`<ol class="rmb-plan">${items.join("")}</ol>`);
-      parts.push(`<div class="rmb-plan-total">Боевая прибавка плана: <b>+${esc(fmt1(m.totalAtkGain))}</b> к натиску и <b>+${esc(fmt1(m.totalDefGain))}</b> к обороне (база) · шагов: ${m.plan.length} · ОД: ${m.plan.length}. Кнопка «Выполнить» спросит подтверждение и сделает один шаг.</div>`);
+      const pEco = m.economy || {};
+      const planMoney = pEco.planSilver > 0 ? ` · 💰 план тратит ≈${esc(fmt1(pEco.planSilver))} сер., после плана останется ≈${esc(fmt1(pEco.silverAfterPlan))} сер.` : "";
+      parts.push(`<div class="rmb-plan-total">Боевая прибавка плана: <b>+${esc(fmt1(m.totalAtkGain))}</b> к натиску и <b>+${esc(fmt1(m.totalDefGain))}</b> к обороне (база) · шагов: ${m.plan.length} · ОД: ${m.plan.length}${planMoney}. Кнопка «Выполнить» спросит подтверждение и сделает один шаг.</div>`);
+      if (m.plan.length > 1) parts.push('<button type="button" class="rmb-act-btn rmb-act-all" data-rmb-act="all">▶ Выполнить весь план (по очереди, с одним подтверждением)</button>');
+    }
+    if (m.risks && m.risks.length) {
+      parts.push('<div class="rmb-section-title" style="margin-top:8px">⚠ Риски и что требует внимания</div>');
+      for (const r of m.risks) parts.push(`<div class="rmb-adv-warn ${r.tone === "red" ? "red" : ""}">${esc(r.text)}</div>`);
     }
     if (m.altEquip) {
       const e = m.altEquip;
@@ -1252,6 +1586,33 @@
     parts.push(`<div class="rmb-tags">${chips}</div>`);
     parts.push(`<div class="rmb-legend">Казна: налоги ${esc(fmt1(e.tax))} сер. · еда ${esc(fmt1(e.food))} · население ${esc(fmt1(e.pop))} · люди ${esc(fmt1(e.manpower))}</div>`);
     if (e.winterTip) parts.push(`<div class="rmb-adv-warn ${/не готов|нужн|не хватает|недоступ/i.test(e.winterTip) ? "red" : ""}">❄ ${esc(e.winterTip)}</div>`);
+    const outlook = [];
+    if (e.grainDays != null) outlook.push(`🌾 Зерна (${fmt1(e.stockGrain)}) хватит примерно на ${fmt1(e.grainDays)} х. при балансе ${fmt1(e.netGrain)}/ход.`);
+    else if (e.netGrain >= 0) outlook.push(`🌾 Зерна хватает: запас ${fmt1(e.stockGrain)}, баланс +${fmt1(e.netGrain)}/ход.`);
+    if (e.planSilver > 0) outlook.push(`💰 План «Совета» тратит ≈${fmt1(e.planSilver)} сер. — ${e.silverAfterPlan >= 0 ? `после плана останется ≈${fmt1(e.silverAfterPlan)} сер.` : `не хватает ≈${fmt1(-e.silverAfterPlan)} сер.`}`);
+    else outlook.push(`💰 Серебро: ${fmt1(e.stockSilver)} (баланс ${e.netSilver >= 0 ? "+" : ""}${fmt1(e.netSilver)}/ход).`);
+    if (outlook.length) parts.push(`<div class="rmb-outlook">${outlook.map(esc).join("<br>")}</div>`);
+    const ser = e.series || {};
+    const days = ser.days || [];
+    if (days.length >= 2) {
+      const blocks = [
+        { cls: "silver", title: "💰 Серебро", vals: ser.silver || [], fmt: fmt1 },
+        { cls: "grain", title: "🌾 Зерно", vals: ser.grain || [], fmt: fmt1 },
+        { cls: "army", title: "👥 Рать, сотен", vals: ser.army || [], fmt: fmt1 },
+        { cls: "price", title: "🛒 Цена зерна, сер.", vals: ser.grainPrice || [], fmt: fmt2 }
+      ];
+      const charts = blocks.map(b => {
+        const vals = b.vals.map(Number);
+        if (vals.length < 2) return "";
+        const first = vals[0], last = vals[vals.length - 1];
+        const delta = last - first;
+        const tr = Math.abs(delta) < 1e-9 ? "без изменений" : `${delta > 0 ? "▲ +" : "▼ −"}${b.fmt(Math.abs(delta))} (${b.fmt(first)} → ${b.fmt(last)})`;
+        return `<div class="rmb-chart ${b.cls}"><div class="rmb-chart-head"><span>${esc(b.title)}</span><span class="rmb-chart-delta">${esc(tr)}</span></div>${sparkline(vals, "currentColor")}<div class="rmb-chart-days">ходы ${esc(days[0])}–${esc(days[days.length - 1])} · точек: ${vals.length}</div></div>`;
+      }).join("");
+      parts.push(`<details class="rmb-charts" open><summary>📈 Динамика по дням</summary>${charts}</details>`);
+    } else {
+      parts.push(`<div class="rmb-legend">📈 Графики появятся после 2+ дней наблюдения (накоплено дней: ${days.length}).</div>`);
+    }
     if (m.market && m.market.prices.length) {
       const lines = m.market.prices.map(p => {
         const tr = p.changePct != null ? ` (${p.changePct > 0 ? "▲ +" : "▼ "}${p.changePct.toFixed(1)}%)` : "";
@@ -1276,9 +1637,29 @@
         <div class="rmb-unit-head"><span class="rmb-unit-name">${esc(t.name)}</span><span class="rmb-badge reb">мятежники</span><span class="rmb-unit-avail ok">${t.hops != null ? (t.hops === 0 ? "своя земля" : `~${t.hops} перех.`) : "далеко"}</span></div>
         <div class="rmb-unit-stats">${esc(t.terrain)} · гарнизон ${esc(fmt1(t.gar))} + ополчение ≈${esc(fmt1(t.mil))}${t.fort ? ` · острог ${t.fort}` : ""} → защита ≈ <b>${esc(fmt1(t.defEst))}</b></div>
         <div class="rmb-unit-stats">Отряд: <b>${force || "—"}</b></div>
-        <div class="rmb-unit-stats">Натиск ≈ <b>${esc(fmt1(t.estAtk))}</b> против защиты ≈ ${esc(fmt1(t.defEst))} → перевес ×${esc(fmt2(t.ratio))}</div>
+        <div class="rmb-unit-stats">Натиск ≈ <b>${esc(fmt1(t.estAtk))}</b> против защиты ≈ ${esc(fmt1(t.defEst))} → перевес ×${esc(fmt2(t.ratio))}${t.riverRisk ? ' · <span class="rmb-muted">⚠ река без моста: возможен штраф ×0.82</span>' : ""}</div>
         <div class="rmb-unit-why">Дома останется обороны ≈${Math.round(t.homeDefPct * 100)}%. Бот походы не отправляет — выберите эти отряды в игре.</div>
       </div>`);
+    }
+    if (planner.warAdvice && planner.warAdvice.length) {
+      parts.push('<div class="rmb-section-title" style="margin-top:6px">⚔ Войны: оценка по летописи</div>');
+      for (const w of planner.warAdvice) {
+        const line = w.avgDef != null
+          ? `${w.name}: наша рать ≈${fmt1(planner.ourAttack)} против средней защиты ≈${fmt1(w.avgDef)} (боёв: ${w.battles}) → ${w.ratio >= 1 ? "перевес наш ×" + fmt2(w.ratio) + ", победа атаки ~" + Math.round(w.pAtt * 100) + "%" : "перевес врага ×" + fmt2(1 / w.ratio)}. Оценка по прошлым боям, конкретная область может отличаться; для перехвата их похода ориентир — их средняя защита в атаке (см. карточку похода).`
+          : `${w.name}: рать ≈${fmt1(w.army)} сотен, боёв в летописи пока нет — прогноз по этой державе недоступен.`;
+        parts.push(`<div class="rmb-unit-why">${esc(line)}</div>`);
+      }
+    }
+    if (planner.accuracy && planner.accuracy.total > 0) {
+      const a = planner.accuracy;
+      const pct = Math.round((a.correct / Math.max(1, a.total)) * 100);
+      parts.push(`<div class="rmb-adv-note">📐 Точность прогноза боёв: сбылось <b>${a.correct} из ${a.total}</b> (${pct}%). Прогнозы записываются по замеченным атакам и сверяются с летописью.</div>`);
+      if (a.checks && a.checks.length) {
+        const lines = a.checks.slice(-5).reverse().map(c => `${c.ok ? "✅" : "❌"} ход ${c.day}: ${c.realm} → ${c.target} · прогноз «${c.pred ? "победа" : "поражение"}», факт «${c.actual ? "победа" : "поражение"}»`);
+        parts.push(`<details class="rmb-units-all"><summary>Последние проверки прогнозов (${a.checks.length})</summary><div class="rmb-details">${lines.map(esc).join("\n")}</div></details>`);
+      }
+    } else {
+      parts.push('<div class="rmb-legend">📐 Точность прогноза появится, когда замеченные атаки сверятся с исходами боёв в летописи.</div>');
     }
     return parts.join("");
   }
@@ -1364,13 +1745,14 @@
 
     const d = defenderEstimate(data, g, t);
     const forecast = isAttack ? forecastForAttack(data, g, c, p, t, insights) : null;
+    if (forecast) recordForecast(g, c, t, forecast);
     let action = "";
     if (isAttack) {
       let defLine = "";
       if (d.kind === "reb") defLine = `🛡 Гарнизон: <b>${esc(fmt1(t.gar))} сотен</b> ополчения → оборона <b>≈${esc(fmt1(d.def))}</b>`;
       else if (d.kind === "self") defLine = `🛡 Ваша рать: <b>⚔ ${esc(fmt1(d.atk))} / 🛡 ${esc(fmt1(d.def))}</b>${t.fort ? ` <span class="rmb-muted">(с острогом)</span>` : ""}`;
       else defLine = `🛡 ${esc(d.line.replace(/^Защитники — /, ""))}`;
-      const fcLine = forecast ? `<div class="rmb-def-line rmb-muted" style="margin-top:4px">🔮 Силы ≈ ${esc(fmt1(forecast.attPower))} против ${esc(fmt1(forecast.defPower))} · потери: победитель ≈${Math.round(forecast.winnerLoss * 100)}%, проигравший ≈${Math.round(forecast.loserLoss * 100)}%</div>` : "";
+      const fcLine = forecast ? `<div class="rmb-def-line rmb-muted" style="margin-top:4px">🔮 Силы ≈ ${esc(fmt1(forecast.attPower))} против ${esc(fmt1(forecast.defPower))}${forecast.penaltyNote ? ` (${esc(forecast.penaltyNote.replace(/^ · /, ""))})` : ""} · потери: победитель ≈${Math.round(forecast.winnerLoss * 100)}%, проигравший ≈${Math.round(forecast.loserLoss * 100)}%</div>` : "";
       action = `<div class="rmb-defblock"><div class="rmb-def-line">${defLine}</div>${verdictHtml(p, d, forecast)}</div>${fcLine}`;
     } else if (isReinf) {
       const where = t.self ? "＋ Подкрепление в вашу область" : (t.reb ? "＋ Усиление мятежников" : `＋ Подкрепление державе ${esc(t.ownerName)}`);
@@ -1391,8 +1773,18 @@
     det.push(d.line);
     if (isAttack && d.def != null && d.def > 0 && p.landCount > 0) det.push(`Оценка боя (база, без бонусов и местного ополчения): натиск ${fmt1(p.atk)} против обороны ${fmt1(d.def)}`);
     if (forecast) {
-      det.push(`Прогноз боя (по летописи, боёв для оценки: ${forecast.sample}; множитель атаки ×${fmt2(forecast.attMult)}): сила атаки ≈ ${fmt1(forecast.attPower)} против защиты ≈ ${fmt1(forecast.defPower)} (${forecast.defNote})`);
+      det.push(`Прогноз боя (по летописи, боёв для оценки атаки: ${forecast.sample}${forecast.defSample ? `, защиты: ${forecast.defSample}` : ""}; множитель атаки ×${fmt2(forecast.attMult)}${forecast.penaltyNote}): сила атаки ≈ ${fmt1(forecast.attPower)} против защиты ≈ ${fmt1(forecast.defPower)} (${forecast.defNote})`);
       det.push(`Ожидаемые потери (по истории боёв): победитель ≈ ${Math.round(forecast.winnerLoss * 100)}%, проигравший ≈ ${Math.round(forecast.loserLoss * 100)}% рати`);
+    }
+    if (isAttack && insights && p.landCount > 0) {
+      const r = g.me && g.me.army_rating;
+      const edefHist = insights.byDef && insights.byDef[c.realm];
+      const edefMult = edefHist && edefHist.length ? avgNum(edefHist) : insights.avgDef;
+      const eDef = p.def * edefMult;
+      if (r && eDef > 0) {
+        const ir = Number(r.attack) / eDef;
+        det.push(`Оценка перехвата (если он доступен): наш натиск ≈ ${fmt1(r.attack)} против обороны похода ≈ ${fmt1(eDef)} → ${ir >= 1 ? "перевес наш ×" + fmt2(ir) : "перевес похода ×" + fmt2(1 / ir)}`);
+      }
     }
     if (isReinf && t.self) {
       const r = g.me && g.me.army_rating;
@@ -1425,32 +1817,57 @@
   const sig = c => JSON.stringify([c.units, c.eta, c.status, c.target, c.mode]);
 
   async function runAutoBuy(data, g) {
-    if (!CFG.execute || !CFG.autoBuyEnabled) return;
-    const key = `${g.day}:grain`;
-    if (st.done.has(key)) return;
-    const qr = await fetch("/api/commerce/quote", { method: "POST", headers, body: JSON.stringify({ res: "grain", side: "buy", amount: CFG.maxAmount }) });
-    const qd = await qr.json();
-    const q = qd.quote;
-    if (!qd.ok || !q || !q.can_trade) return;
-    const unit = Number(q.total) / Number(q.amount);
-    if (!(unit <= CFG.maxUnitPrice)) return;
-    log(`АВТО: покупка зерна ×${q.amount} по ${unit.toFixed(2)} сер.`);
-    const ar = await fetch("/api/action", { method: "POST", headers, body: JSON.stringify({ action: "market", params: { res: "grain", side: "buy", amount: q.amount, quote_id: q.quote_id, confirm: true } }) });
-    const ad = await ar.json();
-    log(ad.ok ? "АВТО: " + ad.msg : "АВТО отказ: " + ad.msg);
-    st.done.add(key);
+    try {
+      if (!CFG.execute || !CFG.autoBuyEnabled) return;
+      const s = getSettings();
+      const me = g.me;
+      if (!me || !me.realm) return;
+      const res = me.realm.res || {};
+      const mkt = me.market || {};
+      const rem = me.commerce && me.commerce.market_remaining || {};
+      const target = Number(s.grainTarget) || 200;
+      const maxPrice = Number(s.autoBuyPrice) || 2;
+      const stock = Number(res.grain) || 0;
+      if (stock >= target) return;
+      const left = rem.grain ? Number(rem.grain.buy) : 0;
+      if (!(left > 0)) return;
+      const price = Number(mkt.grain && mkt.grain.buy) || 0;
+      if (!(price > 0) || price > maxPrice) return;
+      const want = Math.ceil(target - stock);
+      const qty = Math.min(want, left, Math.floor((Number(res.silver) || 0) / price));
+      if (!(qty > 0)) return;
+      const key = `${g.day}:grain:${qty}`;
+      if (st.done.has(key)) return;
+      const qr = await fetch("/api/commerce/quote", { method: "POST", headers, body: JSON.stringify({ res: "grain", side: "buy", amount: qty }) });
+      const qd = await qr.json();
+      if (!qd.ok || !qd.quote) { log("АВТО: не удалось получить цену зерна: " + (qd.msg || "ошибка")); return; }
+      const q = qd.quote;
+      const unit = Number(q.total) / Math.max(1, Number(q.amount));
+      if (!(unit <= maxPrice)) { log(`АВТО: цена зерна ${unit.toFixed(2)} выше лимита ${maxPrice} — пропускаю`); st.done.add(key); return; }
+      log(`АВТО: покупка зерна ×${q.amount} по ${unit.toFixed(2)} сер. (запас ${fmt1(stock)} → цель ${target})`);
+      const ad = await doGameAction("market", { res: "grain", side: "buy", amount: q.amount, quote_id: q.quote_id, confirm: true });
+      log(ad.ok ? "АВТО: " + (ad.msg || "зерно куплено") : "АВТО отказ: " + (ad.msg || "ошибка"));
+      st.done.add(key);
+      if (ad.ok) setTimeout(() => tick(), 1200);
+    } catch (e) {
+      log("АВТО: ошибка " + (e.message || e));
+    }
   }
 
   async function tick() {
     try {
       const data = await loadStatic();
       const g = await getState();
+      st.lastG = g;
       updateMktHistory(g);
+      updateDayHistory(g);
+      updateEconHistory(g);
       if (!st.chronicle || Date.now() - (st.chronoAt || 0) > 60000) {
         const ch = await getChronicle();
         if (ch) { st.chronicle = ch; st.chronoAt = Date.now(); }
       }
       st.insights = battleInsights(st.chronicle && st.chronicle.battles || []);
+      checkForecastAccuracy();
       const me = g.me && g.me.realm ? g.me.realm.id : null;
       const foreign = (g.world.campaigns || []).filter(c => c.realm !== me);
       const next = new Map(foreign.map(c => [c.id, c]));
@@ -1467,6 +1884,7 @@
       st.prev = next;
       st.currentCount = foreign.length;
       updateCampaignHistory(data, g, foreign);
+      runAlerts(data, g, foreign);
       const sm = summaryModel(data, g);
       st.summaryHtml = renderSummaryHtml(sm);
       let adv = null;
@@ -1520,6 +1938,65 @@
     st.ui.logs.scrollTop = st.ui.logs.scrollHeight;
   }
 
+  function downloadFile(name, text, mime) {
+    try {
+      const blob = new Blob([text], { type: mime || "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { try { a.remove(); URL.revokeObjectURL(url); } catch (e) {} }, 1500);
+      log("Экспорт: " + name);
+      return true;
+    } catch (e) {
+      log("Экспорт не удался: " + (e.message || e));
+      return false;
+    }
+  }
+
+  function buildSummaryText() {
+    const g = st.lastG;
+    const adv = st.advModel;
+    const lines = ["Русь. Время Орды — сводка монитора"];
+    if (!g || !g.me || !g.me.realm) return lines.concat(["Данных состояния пока нет."]).join("\n");
+    const res = g.me.realm.res || {};
+    const cal = g.calendar || {};
+    lines.push(`Ход ${g.day}${g.date ? " · " + g.date : ""}${g.season ? " · " + g.season : ""}${cal.forecast ? ` · прогноз следующей зимы: ${cal.forecast}` : ""}`);
+    lines.push(`Ресурсы: серебро ${fmt1(res.silver)}, зерно ${fmt1(res.grain)}, дерево ${fmt1(res.wood)}, железо ${fmt1(res.iron)}, камень ${fmt1(res.stone)}, люди ${fmt1(g.me.manpower)}, ОД ${fmt1(g.me.realm.ap)}`);
+    if (adv) {
+      if (adv.economy && adv.economy.nets) lines.push("Балансы: " + adv.economy.nets.map(n => `${RES_LABEL[n.r] || n.r} ${n.v > 0 ? "+" : ""}${fmt1(n.v)}`).join(", "));
+      if (adv.economy && adv.economy.grainDays != null) lines.push(`Запаса зерна хватит примерно на ${fmt1(adv.economy.grainDays)} х. (баланс ${fmt1(adv.economy.netGrain)}/ход)`);
+      lines.push("", "План «Совета»:");
+      if (adv.plan && adv.plan.length) adv.plan.forEach((s, i) => lines.push(`  ${i + 1}. ${stepDescribe(s)} (${stepCostText(s)})`));
+      else lines.push("  (план пуст)");
+      if (adv.economy && adv.economy.planSilver > 0) lines.push(`  Серебро: план тратит ≈${fmt1(adv.economy.planSilver)}, останется ≈${fmt1(adv.economy.silverAfterPlan)}`);
+      if (adv.warnings && adv.warnings.length) { lines.push("", "Предупреждения:"); adv.warnings.forEach(w => lines.push("  - " + w)); }
+      if (adv.risks && adv.risks.length) { lines.push("", "Риски:"); adv.risks.forEach(r => lines.push(`  - ${r.tone === "red" ? "[!] " : ""}${r.text}`)); }
+      if (adv.market && adv.market.prices) {
+        lines.push("", "Рынок:");
+        adv.market.prices.forEach(p => lines.push(`  ${p.name}: купить ${fmt2(p.buy)}, продать ${fmt2(p.sell)}${p.leftBuy != null ? `, лимит закупки ${fmt1(p.leftBuy)}` : ""}`));
+      }
+    }
+    const acc = st.accuracy;
+    if (acc && acc.total > 0) lines.push("", `Точность прогноза боёв: ${acc.correct} из ${acc.total} (${Math.round((acc.correct / acc.total) * 100)}%)`);
+    lines.push("", `Сформировано: ${new Date().toLocaleString("ru-RU")}`);
+    return lines.join("\n");
+  }
+
+  function buildHistoryCsv() {
+    const days = st.econHistory && st.econHistory.days || {};
+    const keys = Object.keys(days).map(Number).sort((a, b) => a - b);
+    const rows = [["day", "army", "silver", "grain", "netGrain", "power", "attack", "defense", "grainPrice"].join(";")];
+    for (const d of keys) {
+      const h = days[d] || {};
+      rows.push([d, h.army || 0, h.silver || 0, h.grain || 0, h.netGrain || 0, h.power || 0, h.attack || 0, h.defense || 0, h.grainPrice || 0].join(";"));
+    }
+    return "\uFEFF" + rows.join("\r\n");
+  }
+
   function askConfirm(text) {
     return new Promise(resolve => {
       try {
@@ -1547,14 +2024,20 @@
     return "";
   }
 
+  function stepCostObj(stp) {
+    if (!stp) return {};
+    if (stp.type === "equip") return stp.e.cost || {};
+    if (stp.type === "unit") return scaledCost(stp.u.cost, stp.qty);
+    if (stp.type === "build") return stp.b.cost || {};
+    if (stp.type === "tech") return stp.t.cost || {};
+    if (stp.type === "buy") return stp.cost || {};
+    return {};
+  }
+
   function stepCostText(stp) {
     if (!stp) return "";
-    if (stp.type === "equip") return fmtCost(stp.e.cost);
-    if (stp.type === "unit") return fmtCost(scaledCost(stp.u.cost, stp.qty));
-    if (stp.type === "build") return fmtCost(stp.b.cost);
-    if (stp.type === "tech") return fmtCost(stp.t.cost);
     if (stp.type === "buy") return "≈ " + fmtCost(stp.cost);
-    return "";
+    return fmtCost(stepCostObj(stp));
   }
 
   async function executeBuy(res, qty) {
@@ -1603,6 +2086,52 @@
     }
   }
 
+  async function executeWholePlan() {
+    if (st.busy) return;
+    const adv = st.advModel;
+    const plan = adv && adv.plan || [];
+    if (!plan.length) { log("План пуст — выполнять нечего"); return; }
+    const costs = {};
+    for (const stp of plan) {
+      let c = {};
+      if (stp.type === "equip") c = stp.e.cost;
+      else if (stp.type === "unit") c = scaledCost(stp.u.cost, stp.qty);
+      else if (stp.type === "build") c = stp.b.cost;
+      else if (stp.type === "tech") c = stp.t.cost;
+      else if (stp.type === "buy") c = stp.cost;
+      for (const [r, v] of Object.entries(c || {})) costs[r] = (costs[r] || 0) + (Number(v) || 0);
+    }
+    const lines = plan.map((stp, i) => `${i + 1}) ${stepDescribe(stp)}`).join("\n");
+    const ok = await askConfirm(`Выполнить весь план (${plan.length} шагов, ${plan.length} ОД)?\n${lines}\n\nИтого спишется: ${fmtCost(costs)}.\nШаги будут выполнены по очереди; при первой ошибке выполнение остановится. Продолжить?`);
+    if (!ok) return;
+    st.busy = true;
+    const report = [];
+    try {
+      for (let i = 0; i < plan.length; i++) {
+        const stp = plan[i];
+        let res = null;
+        try {
+          if (stp.type === "buy") {
+            const qr = await fetch("/api/commerce/quote", { method: "POST", headers, body: JSON.stringify({ res: stp.res, side: "buy", amount: stp.qty }) });
+            const qd = await qr.json();
+            if (qd.ok && qd.quote) res = await doGameAction("market", { res: stp.res, side: "buy", amount: qd.quote.amount, quote_id: qd.quote.quote_id, confirm: true });
+            else res = { ok: false, msg: qd.msg || "нет цены" };
+          } else if (stp.type === "equip") res = await doGameAction("equipment", { branch: stp.e.key, expected_level: stp.e.level });
+          else if (stp.type === "unit") res = await doGameAction("recruit", { unit: stp.u.k, count: stp.qty });
+          else if (stp.type === "build") res = await doGameAction("build", { province: stp.b.pid, building: stp.b.key });
+          else if (stp.type === "tech") res = await doGameAction("research", { tech: stp.t.k });
+        } catch (e) { res = { ok: false, msg: e.message || String(e) }; }
+        const okStep = !!(res && res.ok);
+        report.push(`${okStep ? "✅" : "❌"} ${stepDescribe(stp)}${okStep ? "" : ": " + ((res && res.msg) || "ошибка")}`);
+        if (!okStep) break;
+      }
+    } finally {
+      st.busy = false;
+    }
+    for (const line of report) log("ПЛАН: " + line);
+    await tick();
+  }
+
   function setTab(tab) {
     st.tab = tab;
     saveLSStr("rmb-tab", tab);
@@ -1631,6 +2160,7 @@
       if (actBtn.disabled || st.busy) return;
       const act = actBtn.getAttribute("data-rmb-act");
       if (act === "plan") executePlanStep(Number(actBtn.getAttribute("data-step")));
+      else if (act === "all") executeWholePlan();
       else if (act === "buy") executeBuy(actBtn.getAttribute("data-res"), Number(actBtn.getAttribute("data-qty")));
     }
   }
@@ -1753,6 +2283,100 @@
 .rmb-act-btn{margin-top:6px;border:0;background:#2f6f3e;color:#fff;border-radius:9px;padding:6px 12px;font-size:12px;font-weight:700;line-height:1.2;vertical-align:middle}
 .rmb-act-btn:active{opacity:.85}
 .rmb-act-btn:disabled{opacity:.5}
+.rmb-outlook{font-size:12px;line-height:1.45;color:#33501f;background:#eef5e5;border:1px solid #c6dab4;border-radius:8px;padding:6px 9px;margin-top:6px}
+.rmb-charts summary{font-size:11.5px;color:#8a7350;cursor:pointer;margin-top:6px;outline:none}
+.rmb-chart{background:#faf5e8;border:1px solid #e3d6bb;border-radius:9px;padding:6px 8px;margin-top:6px;color:#3c2414}
+.rmb-chart.silver{color:#a0690a}
+.rmb-chart.grain{color:#2f6f3e}
+.rmb-chart.army{color:#8a2f1f}
+.rmb-chart.price{color:#4a3b6b}
+.rmb-chart-head{display:flex;justify-content:space-between;gap:6px;font-size:11.5px;font-weight:700;flex-wrap:wrap}
+.rmb-chart-delta{font-weight:600;opacity:.9}
+.rmb-chart-days{font-size:10.5px;color:#8a7350}
+.rmb-spark{display:block;margin-top:2px}
+.rmb-set-card{background:#fff;border:1px solid #e3d6bb;border-radius:11px;padding:8px 10px;display:flex;flex-direction:column;gap:7px}
+.rmb-set-row{display:flex;flex-direction:column;gap:3px;font-size:12px;color:#4a4032}
+.rmb-set-row input[type=number]{border:1px solid #c9b58a;background:#fffdf5;color:#2b1d10;border-radius:8px;padding:6px 8px;font-size:13px;width:100%;box-sizing:border-box}
+.rmb-set-check{display:flex;align-items:center;gap:7px;font-size:12.5px;color:#4a4032}
+.rmb-set-check input{width:18px;height:18px;accent-color:#3c2414}
+.rmb-set-actions{display:flex;gap:6px;flex-wrap:wrap}
+#rmb-root.rmb-big .rmb-body{font-size:15px}
+#rmb-root.rmb-big .rmb-adv-title{font-size:18px}
+#rmb-root.rmb-big .rmb-plan-body{font-size:14px}
+#rmb-root.rmb-big .rmb-plan-body b{font-size:14.5px}
+#rmb-root.rmb-big .rmb-plan-detail,#rmb-root.rmb-big .rmb-adv-warn,#rmb-root.rmb-big .rmb-adv-note,#rmb-root.rmb-big .rmb-unit-stats,#rmb-root.rmb-big .rmb-unit-why,#rmb-root.rmb-big .rmb-legend,#rmb-root.rmb-big .rmb-outlook,#rmb-root.rmb-big .rmb-adv-wars,#rmb-root.rmb-big .rmb-def-line,#rmb-root.rmb-big .rmb-plan-total,#rmb-root.rmb-big .rmb-details{font-size:13.5px}
+#rmb-root.rmb-big .rmb-alert{font-size:14px}
+#rmb-root.rmb-big .rmb-kv b{font-size:18px}
+#rmb-root.rmb-big .rmb-kv span,#rmb-root.rmb-big .rmb-tag,#rmb-root.rmb-big .rmb-badge{font-size:11.5px}
+#rmb-root.rmb-big .rmb-tab{font-size:13.5px;padding:8px 12px}
+#rmb-root.rmb-big .rmb-btn,#rmb-root.rmb-big .rmb-style,#rmb-root.rmb-big .rmb-set-row,#rmb-root.rmb-big .rmb-set-check{font-size:14px}
+#rmb-root.rmb-big .rmb-unit-name,#rmb-root.rmb-big .rmb-name{font-size:14px}
+#rmb-root.rmb-compact .rmb-body{gap:7px;padding:8px 10px 10px}
+#rmb-root.rmb-compact .rmb-card{padding:6px 8px 5px;margin-bottom:5px}
+#rmb-root.rmb-compact .rmb-unit-card{padding:5px 7px;margin-bottom:4px}
+#rmb-root.rmb-compact .rmb-plan-item{padding:4px 6px;gap:5px}
+#rmb-root.rmb-compact .rmb-adv-warn,#rmb-root.rmb-compact .rmb-adv-note{margin-top:4px;padding:4px 7px}
+#rmb-root.rmb-compact .rmb-tabs{padding:4px 8px;gap:4px}
+#rmb-root.rmb-compact .rmb-tab{padding:4px 8px;font-size:11.5px}
+#rmb-root.rmb-compact .rmb-section-title{margin-bottom:2px}
+#rmb-root.rmb-compact .rmb-advisor{padding:7px 8px 6px}
+#rmb-root.rmb-compact .rmb-tab-panel{gap:7px}
+#rmb-root.rmb-dark{color:#e8dcc2;background:#15120e}
+#rmb-root.rmb-dark #rmb-panel{background:#15120e}
+#rmb-root.rmb-dark .rmb-head{background:#0f0d0a;color:#f3e6c8}
+#rmb-root.rmb-dark .rmb-chip{background:rgba(255,255,255,.12)}
+#rmb-root.rmb-dark .rmb-tabs{background:#221c14;border-bottom-color:#3a3024}
+#rmb-root.rmb-dark .rmb-tab{background:#2a2218;color:#d9c8a6;border-color:#4a3c2a}
+#rmb-root.rmb-dark .rmb-tab.on{background:#e8d5a8;color:#1c150e;border-color:#e8d5a8}
+#rmb-root.rmb-dark .rmb-controls{background:#1d1812;border-top-color:#3a3024}
+#rmb-root.rmb-dark .rmb-btn{background:#2a2218;color:#f0e2c4;border-color:#54432f}
+#rmb-root.rmb-dark .rmb-btn:active{background:#3a2f22}
+#rmb-root.rmb-dark .rmb-auto{color:#bca986}
+#rmb-root.rmb-dark .rmb-advisor{background:#221b13;border-color:#54432f}
+#rmb-root.rmb-dark .rmb-card,#rmb-root.rmb-dark .rmb-unit-card,#rmb-root.rmb-dark .rmb-plan-item,#rmb-root.rmb-dark .rmb-set-card{background:#211b14;border-color:#3d3224}
+#rmb-root.rmb-dark .rmb-card.ours{background:#2b1d17;border-color:#7c4636}
+#rmb-root.rmb-dark .rmb-card.ally{background:#1b2617;border-color:#3f5a33}
+#rmb-root.rmb-dark .rmb-name,#rmb-root.rmb-dark .rmb-unit-name,#rmb-root.rmb-dark .rmb-plan-body b,#rmb-root.rmb-dark .rmb-kv b,#rmb-root.rmb-dark .rmb-unit-stats b,#rmb-root.rmb-dark .rmb-adv-title{color:#f5e9cf}
+#rmb-root.rmb-dark .rmb-stat,#rmb-root.rmb-dark .rmb-kv{background:#2a2117;border-color:#3d3224}
+#rmb-root.rmb-dark .rmb-stat span,#rmb-root.rmb-dark .rmb-kv span,#rmb-root.rmb-dark .rmb-legend,#rmb-root.rmb-dark .rmb-muted,#rmb-root.rmb-dark .rmb-tiny,#rmb-root.rmb-dark .rmb-adv-wars,#rmb-root.rmb-dark .rmb-adv-date,#rmb-root.rmb-dark .rmb-arrow,#rmb-root.rmb-dark .rmb-chart-days{color:#a4937a}
+#rmb-root.rmb-dark .rmb-section-title{color:#c9b48a}
+#rmb-root.rmb-dark .rmb-empty{color:#a4937a}
+#rmb-root.rmb-dark .rmb-tag{background:#2e251a;color:#d8c6a6}
+#rmb-root.rmb-dark .rmb-tag.warn{background:#4a231d;color:#f2b3a4}
+#rmb-root.rmb-dark .rmb-tag.ok{background:#243a20;color:#a8d69a}
+#rmb-root.rmb-dark .rmb-badge{background:#33291d;color:#d8c6a6}
+#rmb-root.rmb-dark .rmb-badge.war{background:#4a231d;color:#f2b3a4}
+#rmb-root.rmb-dark .rmb-badge.ally{background:#243a20;color:#a8d69a}
+#rmb-root.rmb-dark .rmb-badge.def{background:#243a20;color:#a8d69a}
+#rmb-root.rmb-dark .rmb-badge.atk{background:#4a2a1c;color:#f2b99f}
+#rmb-root.rmb-dark .rmb-badge.uni{background:#2f2845;color:#c9bdf0}
+#rmb-root.rmb-dark .rmb-badge.mode{background:#e8d5a8;color:#1c150e}
+#rmb-root.rmb-dark .rmb-badge.warn{background:#443415;color:#f0d49a}
+#rmb-root.rmb-dark .rmb-alert.green{background:#1f2f19;border-color:#3c5231;color:#bfe0ad}
+#rmb-root.rmb-dark .rmb-alert.red{background:#3b1d18;border-color:#7a3a2e;color:#f2b3a4}
+#rmb-root.rmb-dark .rmb-alert.neutral,#rmb-root.rmb-dark .rmb-inline-alert{background:#2c2419;border-color:#4a3c2a;color:#d8c6a6}
+#rmb-root.rmb-dark .rmb-inline-alert.green{background:#1f2f19;color:#bfe0ad}
+#rmb-root.rmb-dark .rmb-adv-warn{background:#3a2c16;color:#f0d49a}
+#rmb-root.rmb-dark .rmb-adv-warn.red{background:#3b1d18;border-color:#7a3a2e;color:#f2b3a4}
+#rmb-root.rmb-dark .rmb-plan-total{background:#2a2117;color:#d8c6a6}
+#rmb-root.rmb-dark .rmb-plan-num{background:#e8d5a8;color:#1c150e}
+#rmb-root.rmb-dark .rmb-plan-detail,#rmb-root.rmb-dark .rmb-unit-stats,#rmb-root.rmb-dark .rmb-target,#rmb-root.rmb-dark .rmb-def-line,#rmb-root.rmb-dark .rmb-adv-note,#rmb-root.rmb-dark .rmb-unit-why{color:#c9b99e}
+#rmb-root.rmb-dark .rmb-verdict.atk{background:#4a2a1c;color:#f2b99f}
+#rmb-root.rmb-dark .rmb-verdict.def{background:#243a20;color:#a8d69a}
+#rmb-root.rmb-dark .rmb-style{background:#2a2218;color:#d9c8a6;border-color:#4a3c2a}
+#rmb-root.rmb-dark .rmb-style.on{background:#e8d5a8;color:#1c150e;border-color:#e8d5a8}
+#rmb-root.rmb-dark .rmb-details,#rmb-root.rmb-dark .rmb-logs-body{color:#cbbd9f}
+#rmb-root.rmb-dark .rmb-logs-body{background:#17130e}
+#rmb-root.rmb-dark .rmb-outlook{background:#1e2a18;border-color:#3c5231;color:#cfe2bd}
+#rmb-root.rmb-dark .rmb-chart{background:#1a1510;border-color:#3d3224}
+#rmb-root.rmb-dark .rmb-chart.silver{color:#e0b450}
+#rmb-root.rmb-dark .rmb-chart.grain{color:#87c28a}
+#rmb-root.rmb-dark .rmb-chart.army{color:#e59a86}
+#rmb-root.rmb-dark .rmb-chart.price{color:#b7a6e0}
+#rmb-root.rmb-dark .rmb-set-row,#rmb-root.rmb-dark .rmb-set-check{color:#d8c6a6}
+#rmb-root.rmb-dark .rmb-set-row input[type=number]{background:#15110d;border-color:#54432f;color:#f5e9cf}
+#rmb-root.rmb-dark .rmb-set-check input{accent-color:#e8d5a8}
+#rmb-root.rmb-dark .rmb-foot{color:#8f8068}
 `;
 
   function injectCss() {
@@ -1766,12 +2390,31 @@
   function buildUi() {
     injectCss();
     st.tab = loadLSStr("rmb-tab", st.tab || "adv");
-    if (!["adv", "army", "build", "camp", "recon"].includes(st.tab)) st.tab = "adv";
+    if (!["adv", "army", "build", "camp", "recon", "settings"].includes(st.tab)) st.tab = "adv";
     st.style = loadLSStr("rmb-style", st.style || "balanced");
     st.history = loadLS("rmb-campaign-history-v1", []);
     if (!Array.isArray(st.history)) st.history = [];
     st.mktHistory = loadLS("rmb-mkt-history-v1", { days: {} });
     if (!st.mktHistory || typeof st.mktHistory !== "object" || !st.mktHistory.days) st.mktHistory = { days: {} };
+    getSettings();
+    CFG.autoBuyEnabled = !!st.settings.autoBuy;
+    CFG.execute = !!st.settings.autoBuy;
+    st.historyDays = loadLS("rmb-state-history-v1", {});
+    if (!st.historyDays || typeof st.historyDays !== "object") st.historyDays = {};
+    st.econHistory = loadLS("rmb-econ-history-v1", { days: {} });
+    if (!st.econHistory || typeof st.econHistory !== "object" || !st.econHistory.days) st.econHistory = { days: {} };
+    for (const [d, h] of Object.entries(st.historyDays)) {
+      if (!st.econHistory.days[d] && h && typeof h === "object") {
+        st.econHistory.days[d] = {
+          army: Number(h.army) || 0, silver: Number(h.silver) || 0, grain: Number(h.grain) || 0,
+          netGrain: Number(h.grainNet) || 0, power: 0, attack: 0, defense: 0, grainPrice: 0
+        };
+      }
+    }
+    st.predictions = loadLS("rmb-predictions-v1", []);
+    if (!Array.isArray(st.predictions)) st.predictions = [];
+    st.accuracy = loadLS("rmb-accuracy-v1", { total: 0, correct: 0, checks: [] });
+    if (!st.accuracy || typeof st.accuracy !== "object") st.accuracy = { total: 0, correct: 0, checks: [] };
 
     const root = document.createElement("div");
     root.id = "rmb-root";
@@ -1791,7 +2434,7 @@
 
     const tabs = document.createElement("div");
     tabs.className = "rmb-tabs";
-    const tabDefs = [["adv", "🧭 Совет"], ["army", "⚔ Войска"], ["build", "🏗 Стройка"], ["camp", "🚩 Походы"], ["recon", "🕵 Разведка"]];
+    const tabDefs = [["adv", "🧭 Совет"], ["army", "⚔ Войска"], ["build", "🏗 Стройка"], ["camp", "🚩 Походы"], ["recon", "🕵 Разведка"], ["settings", "⚙ Настройки"]];
     const tabBtns = [];
     for (const [key, label] of tabDefs) {
       const b = document.createElement("button");
@@ -1816,6 +2459,7 @@
     const panelBuild = mkPanel("build");
     const panelCamp = mkPanel("camp");
     const panelRecon = mkPanel("recon");
+    const panelSettings = mkPanel("settings");
 
     const advisor = document.createElement("div");
     advisor.id = "rmb-advisor";
@@ -1866,7 +2510,35 @@
     logsWrap.append(logsSum, logs);
     panelRecon.append(recon, logsWrap);
 
-    body.append(panelAdv, panelArmy, panelBuild, panelCamp, panelRecon);
+    const curS = getSettings();
+    panelSettings.innerHTML = `
+      <div class="rmb-section-title">⚙ Настройки советника и бота</div>
+      <div class="rmb-set-card">
+        <label class="rmb-set-row"><span>Цель запаса зерна (шт.)</span><input type="number" id="rmb-set-grain" min="0" step="10" value="${esc(String(curS.grainTarget))}"></label>
+        <label class="rmb-set-row"><span>Макс. цена покупки зерна (сер./шт.)</span><input type="number" id="rmb-set-price" min="0.1" step="0.05" value="${esc(String(curS.autoBuyPrice))}"></label>
+        <label class="rmb-set-row"><span>Лимит серебра на план «Совета» (0 — без лимита)</span><input type="number" id="rmb-set-silver" min="0" step="50" value="${esc(String(curS.maxSilverPerPlan))}"></label>
+      </div>
+      <div class="rmb-set-card">
+        <label class="rmb-set-check"><input type="checkbox" id="rmb-set-notify" ${curS.notify ? "checked" : ""}><span>Уведомления браузера (атаки, зерно, зима)</span></label>
+        <label class="rmb-set-check"><input type="checkbox" id="rmb-set-sound" ${curS.sound ? "checked" : ""}><span>Звук тревоги</span></label>
+        <label class="rmb-set-check"><input type="checkbox" id="rmb-set-dark" ${curS.dark ? "checked" : ""}><span>🌙 Тёмная тема</span></label>
+        <label class="rmb-set-check"><input type="checkbox" id="rmb-set-big" ${curS.big ? "checked" : ""}><span>🔎 Крупный шрифт</span></label>
+        <label class="rmb-set-check"><input type="checkbox" id="rmb-set-compact" ${curS.compact ? "checked" : ""}><span>📦 Компактный режим</span></label>
+      </div>
+      <div class="rmb-set-actions">
+        <button type="button" class="rmb-btn" id="rmb-set-save">💾 Сохранить настройки</button>
+        <button type="button" class="rmb-btn" id="rmb-set-notify-perm">🔔 Разрешить уведомления</button>
+      </div>
+      <div class="rmb-set-card">
+        <div class="rmb-section-title">Экспорт</div>
+        <div class="rmb-set-actions">
+          <button type="button" class="rmb-btn" id="rmb-export-txt">📄 Сводка TXT</button>
+          <button type="button" class="rmb-btn" id="rmb-export-csv">📊 История CSV</button>
+        </div>
+        <div class="rmb-legend" style="margin-top:6px">Изменения темы и шрифта применяются сразу; пороги и уведомления — после сохранения.</div>
+      </div>`;
+
+    body.append(panelAdv, panelArmy, panelBuild, panelCamp, panelRecon, panelSettings);
 
     const controls = document.createElement("div");
     controls.className = "rmb-controls";
@@ -1888,15 +2560,19 @@
     const autoChk = document.createElement("input");
     autoChk.type = "checkbox";
     autoChk.checked = CFG.autoBuyEnabled;
-    autoLbl.append(autoChk, document.createTextNode(`Авто-покупка: 1 зерно ≤ ${CFG.maxUnitPrice} сер.`));
+    const autoTxt = document.createTextNode("Авто-закупка зерна");
+    autoLbl.append(autoChk, autoTxt);
     autoChk.onchange = async () => {
+      const s = getSettings();
       if (!autoChk.checked) {
         CFG.autoBuyEnabled = false;
         CFG.execute = false;
-        log("Авто-покупка выключена");
+        s.autoBuy = false;
+        saveSettings();
+        log("Авто-закупка выключена");
         return;
       }
-      const question = `Включить авто-покупку 1 зерна по цене ≤ ${CFG.maxUnitPrice} сер.? Бот будет реально тратить серебро один раз за ход.`;
+      const question = `Включить умную авто-закупку зерна до ${s.grainTarget} шт. при цене ≤ ${s.autoBuyPrice} сер./шт.? Бот будет сам покупать зерно, когда есть лимит закупки на ход.`;
       let ok = false;
       try {
         ok = tg.showConfirm ? await new Promise(res => tg.showConfirm(question, r => res(r))) : window.confirm(question);
@@ -1906,7 +2582,9 @@
       if (ok) {
         CFG.autoBuyEnabled = true;
         CFG.execute = true;
-        log("Авто-покупка включена");
+        s.autoBuy = true;
+        saveSettings();
+        log("Авто-закупка включена");
       } else {
         autoChk.checked = false;
       }
@@ -1921,9 +2599,55 @@
 
     st.ui = {
       root, panel, status, body, tabBtns,
-      panels: { adv: panelAdv, army: panelArmy, build: panelBuild, camp: panelCamp, recon: panelRecon },
-      advisor, economy, summary, units, equipment, buildings, techs, planner, list, recon, logs, toggle, autoChk
+      panels: { adv: panelAdv, army: panelArmy, build: panelBuild, camp: panelCamp, recon: panelRecon, settings: panelSettings },
+      advisor, economy, summary, units, equipment, buildings, techs, planner, list, recon, logs, toggle, autoChk, autoTxt
     };
+    const setEl = id => root.querySelector("#" + id);
+    const elGrain = setEl("rmb-set-grain"), elPrice = setEl("rmb-set-price"), elSilver = setEl("rmb-set-silver");
+    const elNotify = setEl("rmb-set-notify"), elSound = setEl("rmb-set-sound"), elDark = setEl("rmb-set-dark"), elBig = setEl("rmb-set-big"), elCompact = setEl("rmb-set-compact");
+    const applySettingsFromUi = (silent, rerender) => {
+      const s = getSettings();
+      const newGrain = Math.max(0, Math.round(Number(elGrain.value) || 0));
+      const newPrice = Math.max(0.01, Number(elPrice.value) || 2);
+      const newSilver = Math.max(0, Math.round(Number(elSilver.value) || 0));
+      const changedThresholds = s.grainTarget !== newGrain || s.autoBuyPrice !== newPrice || s.maxSilverPerPlan !== newSilver;
+      s.grainTarget = newGrain;
+      s.autoBuyPrice = newPrice;
+      s.maxSilverPerPlan = newSilver;
+      s.notify = !!elNotify.checked;
+      s.sound = !!elSound.checked;
+      s.dark = !!elDark.checked;
+      s.big = !!elBig.checked;
+      s.compact = !!elCompact.checked;
+      saveSettings();
+      applyTheme();
+      elGrain.value = String(s.grainTarget);
+      elPrice.value = String(s.autoBuyPrice);
+      elSilver.value = String(s.maxSilverPerPlan);
+      if (!silent) log("Настройки сохранены");
+      if (rerender || changedThresholds) tick();
+    };
+    for (const el of [elGrain, elPrice, elSilver, elNotify, elSound, elDark, elBig, elCompact]) {
+      el.addEventListener("change", () => applySettingsFromUi(false, false));
+    }
+    setEl("rmb-set-save").onclick = () => applySettingsFromUi(false, false);
+    setEl("rmb-set-notify-perm").onclick = async () => {
+      try {
+        if (typeof Notification === "undefined") { log("Уведомления браузера недоступны в этом окружении"); return; }
+        if (Notification.permission === "granted") { log("Уведомления уже разрешены"); return; }
+        const p = await Notification.requestPermission();
+        log(p === "granted" ? "Уведомления разрешены" : "Уведомления не разрешены (можно включить в настройках браузера)");
+      } catch (e) { log("Не удалось запросить уведомления: " + (e.message || e)); }
+    };
+    setEl("rmb-export-txt").onclick = () => {
+      const g = st.lastG;
+      downloadFile(`rus-svodka-ход-${g && g.day != null ? g.day : "x"}.txt`, buildSummaryText(), "text/plain;charset=utf-8");
+    };
+    setEl("rmb-export-csv").onclick = () => {
+      const g = st.lastG;
+      downloadFile(`rus-istoriya-ход-${g && g.day != null ? g.day : "x"}.csv`, buildHistoryCsv(), "text/csv;charset=utf-8");
+    };
+    applyTheme();
     setTab(st.tab);
   }
 
@@ -1941,6 +2665,16 @@
       tick,
       start,
       stop,
+      summaryText: buildSummaryText,
+      historyCsv: buildHistoryCsv,
+      exportTxt: () => {
+        const g = st.lastG;
+        return downloadFile(`rus-svodka-ход-${g && g.day != null ? g.day : "x"}.txt`, buildSummaryText(), "text/plain;charset=utf-8");
+      },
+      exportCsv: () => {
+        const g = st.lastG;
+        return downloadFile(`rus-istoriya-ход-${g && g.day != null ? g.day : "x"}.csv`, buildHistoryCsv(), "text/csv;charset=utf-8");
+      },
       describe: (g, c) => describe(st.staticData, g, c),
       destroy: () => {
         stop();
@@ -1950,7 +2684,7 @@
         delete window.__rusMonitorBot;
       }
     };
-    log("Монитор запущен (наблюдение, авто-покупка выключена)");
+    log("Монитор запущен" + (CFG.autoBuyEnabled ? " (авто-закупка зерна включена)" : " (наблюдение, авто-покупка выключена)"));
     start();
   })();
 })();
